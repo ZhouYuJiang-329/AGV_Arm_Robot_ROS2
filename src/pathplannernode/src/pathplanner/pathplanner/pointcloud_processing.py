@@ -26,7 +26,8 @@ class PointCloudProcessor:
         self.normals = None
     
     def mask_depth_to_color_pointcloud(self, mask, depth_map, color_image, 
-                                       depth_scale=1.0, mask_threshold=0.5):
+                                       depth_scale=1.0, mask_threshold=0.5,
+                                       image_horizontally_flipped=False):
         """将掩码区域转换为带颜色的 3D 点云"""
         if mask.dtype == np.uint8:
             if mask.max() > 1:
@@ -83,8 +84,13 @@ class PointCloudProcessor:
                 else:
                     self.pixel_to_index[v, u] = -1
 
-        # 投影到 3D 空间
-        X = (u_valid - self.cx) * Z / self.fx
+        # Project using the original optical image coordinates. The Astra S ROS
+        # publisher mirrors both RGB and registered depth images for display,
+        # while CameraInfo and the hand-eye transform use the unmirrored optical
+        # frame. Keep mask/depth indexing mirrored, but undo that mirror for rays.
+        u_projection = (depth_map.shape[1] - 1 - u_valid
+                        if image_horizontally_flipped else u_valid)
+        X = (u_projection - self.cx) * Z / self.fx
         Y = (v_valid - self.cy) * Z / self.fy
         points_3d = np.stack([X, Y, Z], axis=1)
 

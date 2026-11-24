@@ -19,6 +19,40 @@ source install/setup.bash
 
 依赖由 `package.xml` 声明，包括 OpenCV、NumPy、PyYAML、cv_bridge、
 message_filters、tf2_ros 和 std_srvs；缺失时用项目正常的 rosdep 流程安装。
+
+### arm2 + 相机 + PathPlanner 调试入口
+
+组合启动 robot_state_publisher、arm2 硬件、Astra S 和 PathPlanner，不连接 AGV 底盘。
+也会自动打开 RViz，固定坐标系为 `arm2_base`，显示机器人模型、TF、
+`/path_planner/path_3d` 点云以及 `/path_planner/cartesian_path` PoseArray。
+默认 `execute_paths:=false`：机械臂只读、未上电；PathPlanner 可以分割并发布路径，
+但硬件会忽略路径。
+
+确认没有另一个 `agv.launch.xml` 或 `ros2_control_node` 在运行，再 source 环境并启动：
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source /tmp/arm_speed_install3/setup.bash
+source install/setup.bash
+ros2 launch handeye_calibration arm2_pathplanner_debug.launch.py
+```
+
+PathPlanner 默认等待 `/click_point`。可用测试发布器指定图像像素触发一次分割和规划：
+
+```bash
+ros2 run pathplanner test_click_publisher --ros-args -p x:=320 -p y:=240
+```
+
+只有明确要让 PathPlanner 驱动 arm2 时才启动执行模式：
+
+```bash
+ros2 launch handeye_calibration arm2_pathplanner_debug.launch.py execute_paths:=true
+```
+
+执行模式会在硬件激活时给机械臂上电；每次发布 `/path_planner/cartesian_path` 都会直接执行，
+所以不要在执行模式下使用测试点击点，也不要与另一个控制器管理器并行启动。先在只读模式
+检查分割目标、路径和 TF 坐标关系，再决定是否切换到执行模式。
+
 先启动工程中真实机械臂状态反馈、robot_state_publisher 和相机，确认
 `arm2_base -> arm2_tool_link` 来自真实关节位置，而非规划目标或模拟状态。
 若相机已在运行，不要重复启动：
@@ -256,12 +290,16 @@ ros2 run handeye_calibration handeye_solve /完整路径/session.json
 ## 本工程相机注意事项
 
 - `camera/src/nodes/astras_node.cpp` 在发布前水平翻转图像，但仍使用原始内参。
-  本采集器默认 `undo_horizontal_flip:=true`，检测前撤销该次翻转。
-  若换成未翻转的驱动，设置 `-p undo_horizontal_flip:=false`。
-  此补偿只针对驱动中显式的 `cv::flip`，还应确认 SDK 没有额外镜像。
-  后续视觉定位也必须使用与标定一致的图像和内参约定。
+  当前 GUI 默认不撤销这次翻转，与当前 PathPlanner 的像素投影约定保持一致；之前
+  同一批固定棋盘数据中，这个约定的固定板残差明显小于撤销翻转的结果。勾选
+  “撤销驱动的水平翻转”会切换到未翻转图像约定，必须同时让后续视觉定位使用同一约定，
+  不能只单独切换标定端。若更换相机驱动，应重新核对图像、内参和 PathPlanner 的约定。
 - 不使用现有相机静态 TF 参与求解，仅查询机械臂基座到末端的 TF。
   输出对应 PnP 光学坐标系：x 向右、y 向下、z 向前。
+- 当前求解使用 OpenCV Park 方法。旧 Windows 采集程序虽然读取了 Rokae SDK 法兰位姿，
+  但 `SaveImg()` 实际写入的是预设目标位姿字符串；当前 ROS2 采集器记录机器人反馈 TF，
+  避免把目标位姿当作实际位姿。旧程序的法兰原点与当前 URDF `arm2_tool_link` 也不同，
+  新结果应以会话中记录的 `tool_frame` 为准，不应直接混用旧法兰外参。
 - 此处末端是 `arm2_tool_link`，不是控制器上任意配置的 TCP。
   若改用控制器反馈，需要先统一参考基座与 TCP 定义。
 - 全流程使用米。不要再经过已有 `handeye_txt2yaml.py` 的毫米转米步骤。

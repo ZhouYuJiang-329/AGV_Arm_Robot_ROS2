@@ -117,7 +117,7 @@ class InteractiveSegmentationROS2:
     
     def __init__(self, depth_path=None, depth_array=None, fx=578.62, 
                  fy=578.62, cx=321.15, cy=242.26,
-                 model_path=None):
+                 model_path=None, image_horizontally_flipped=False):
         """
         初始化交互式分割系统 - ROS2 适配版本
         
@@ -126,6 +126,7 @@ class InteractiveSegmentationROS2:
             depth_array: 深度图 numpy 数组（可选，与 depth_path 二选一）
             fx, fy, cx, cy: 相机内参
             model_path: SAM2 模型路径
+            image_horizontally_flipped: 输入图像是否经过水平翻转；仅影响像素到光线的投影
         """
         # 初始化模型
         self.dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../')
@@ -165,6 +166,7 @@ class InteractiveSegmentationROS2:
         self.fy = fy
         self.cx = cx
         self.cy = cy
+        self.image_horizontally_flipped = image_horizontally_flipped
         
         # 点云相关
         self.pointcloud = None
@@ -344,7 +346,8 @@ class InteractiveSegmentationROS2:
         mask_resized = cv2.resize(self.current_mask.astype(np.float32),
                                   (self.original_image.shape[1], self.original_image.shape[0]))
         self.pointcloud, self.pointcloud_colors = self.pc_processor.mask_depth_to_color_pointcloud(
-            mask_resized, self.depth_map, self.original_image
+            mask_resized, self.depth_map, self.original_image,
+            image_horizontally_flipped=self.image_horizontally_flipped
         )
         
         # 检查点云是否成功生成

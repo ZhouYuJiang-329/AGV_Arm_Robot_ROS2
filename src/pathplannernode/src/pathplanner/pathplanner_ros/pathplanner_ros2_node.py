@@ -256,13 +256,16 @@ class PathPlannerROS2Node(Node):
             if self.planner is None:
                 kwargs = {
                     'depth_array': depth,
-                    'fx': fx, 'fy': fy, 'cx': cx, 'cy': cy
+                    'fx': fx, 'fy': fy, 'cx': cx, 'cy': cy,
+                    # Keep the legacy image-coordinate convention paired with
+                    # the September camera transform used by this setup.
+                    'image_horizontally_flipped': False,
                 }
                 if model_path:
                     kwargs['model_path'] = model_path
                 
                 self.planner = InteractiveSegmentationROS2(**kwargs)
-                self.get_logger().info('路径规划器初始化完成')
+                self.get_logger().info('路径规划器初始化完成（按原始翻转图像坐标投影）')
             else:
                 # 更新深度图
                 self.planner.set_depth(depth)

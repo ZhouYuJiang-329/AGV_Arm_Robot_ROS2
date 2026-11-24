@@ -1,5 +1,10 @@
 pathplanner_ros2_node:
   ros__parameters:
+    # Astra S depth camera intrinsics (from /depth/camera_info), pixels
+    fx: 579.52
+    fy: 579.52
+    cx: 326.24
+    cy: 238.54
     scan_mode: "Short"  
     spacing: 8
     shrink_factor: 10

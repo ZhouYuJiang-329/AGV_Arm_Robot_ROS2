@@ -38,8 +38,9 @@ class HandeyeNode(Node):
             'board_columns': 11,
             'board_rows': 8,
             'square_size_m': 0.020,
-            # Undo cv::flip(..., 1) in this repository's Astra S publisher.
-            'undo_horizontal_flip': True,
+            # Keep the same image convention as the current PathPlanner pipeline.
+            # The alternate, physically unmirrored convention can be selected in the GUI.
+            'undo_horizontal_flip': False,
             'max_reprojection_error_px': 1.0,
             'max_image_age_s': 2.0,
             'reliable_transport': True,

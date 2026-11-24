@@ -14,6 +14,9 @@
   <exec_depend>arm_manual_interfaces</exec_depend>
   <exec_depend>agv_hardware</exec_depend>
   <exec_depend>agv_description</exec_depend>
+  <exec_depend>camera</exec_depend>
+  <exec_depend>pathplanner</exec_depend>
+  <exec_depend>rviz2</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
