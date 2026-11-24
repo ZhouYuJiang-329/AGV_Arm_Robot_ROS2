@@ -51,6 +51,14 @@ int main()
             check(!loadChassisConfig({{"chassis_ip", value}}, config, error), "bad ip accepted");
         check(loadChassisConfig({{"unrelated", "ignored"}}, config, error) && error.empty(),
               "unknown parameters rejected");
+        check(loadChassisConfig({{"robot_ip", "127.0.0.2"}, {"local_ip", ""},
+                                 {"manual_start_unpowered", "true"}}, config, error),
+              "manual readonly startup parameters rejected");
+        check(config.robot_ip == "127.0.0.2" && config.local_ip.empty() && config.manual_start_unpowered,
+              "manual startup parameters ignored");
+        check(!loadChassisConfig({{"robot_ip", "not-an-ip"}}, config, error), "bad robot IP accepted");
+        check(!loadChassisConfig({{"local_ip", "not-an-ip"}}, config, error), "bad local IP accepted");
+        check(!loadChassisConfig({{"manual_start_unpowered", "yes"}}, config, error), "bad startup mode accepted");
         std::cout << "PASS: chassis configuration\n";
         return 0;
     }

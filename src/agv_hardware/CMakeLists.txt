@@ -10,6 +10,9 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
+find_package(arm_manual_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
@@ -59,6 +62,9 @@ ament_target_dependencies(${PROJECT_NAME}
   rclcpp
   rclcpp_lifecycle
   std_msgs
+  sensor_msgs
+  std_srvs
+  arm_manual_interfaces
   geometry_msgs
   tf2_ros
   tf2_geometry_msgs
@@ -111,6 +117,9 @@ install(
 ament_export_libraries(${PROJECT_NAME})
 
 ament_export_dependencies(
+  sensor_msgs
+  std_srvs
+  arm_manual_interfaces
   rclcpp
   rclcpp_lifecycle
   hardware_interface
@@ -129,6 +138,20 @@ if(BUILD_TESTING)
   add_executable(chassis_config_test test/chassis_config_test.cpp src/config.cpp)
   target_compile_features(chassis_config_test PRIVATE cxx_std_17)
   add_test(NAME chassis_config_test COMMAND chassis_config_test)
+  add_executable(manual_joint_limits_test test/manual_joint_limits_test.cpp)
+  target_compile_features(manual_joint_limits_test PRIVATE cxx_std_17)
+  add_test(NAME manual_joint_limits_test COMMAND manual_joint_limits_test)
+  add_executable(manual_cartesian_test test/manual_cartesian_test.cpp)
+  target_compile_features(manual_cartesian_test PRIVATE cxx_std_17)
+  target_link_libraries(manual_cartesian_test eigen)
+  add_test(NAME manual_cartesian_test COMMAND manual_cartesian_test)
+  add_executable(manual_hardware_test test/manual_hardware_test.cpp)
+  target_link_libraries(manual_hardware_test ${PROJECT_NAME})
+  ament_target_dependencies(manual_hardware_test rclcpp rclcpp_lifecycle std_msgs sensor_msgs std_srvs
+    arm_manual_interfaces geometry_msgs tf2_ros tf2_geometry_msgs hardware_interface pluginlib
+    agv_protocol agv_bridge robot_move)
+  add_test(NAME manual_hardware_test COMMAND manual_hardware_test)
+  set_tests_properties(manual_hardware_test PROPERTIES TIMEOUT 15 ENVIRONMENT "ROS_DOMAIN_ID=216")
 
   add_executable(chassis_hardware_test test/chassis_hardware_test.cpp)
   target_link_libraries(chassis_hardware_test ${PROJECT_NAME})

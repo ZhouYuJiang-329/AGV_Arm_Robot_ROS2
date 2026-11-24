@@ -1,0 +1,13 @@
+# 0..2: XYZ in metres; 3..5: rotation about XYZ in radians, at the current TCP.
+uint8 BASE=0
+uint8 TOOL=1
+uint8 axis
+uint8 frame
+float64 delta
+float64 linear_speed_m_s
+float64 angular_speed_rad_s
+---
+# Accepted by SDK, not completed. Pose is SDK endInRef [m, rad], not ROS tool_link.
+bool success
+string message
+float64[6] target_pose

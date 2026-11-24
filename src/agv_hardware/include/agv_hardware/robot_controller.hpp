@@ -28,7 +28,7 @@ public:
     explicit RobotController(const AgvConfig& config);
     
     /// @brief 析构函数
-    ~RobotController();
+    virtual ~RobotController();
 
     /**
      * @brief 连接到机器人控制器
@@ -63,6 +63,21 @@ public:
      * @return 6 个关节的角度数组（弧度）
      */
     std::array<double, 6> getJointPositions();
+    virtual bool readJointPositions(std::array<double, 6>& positions);
+    virtual bool manualReady(std::string& message);
+    virtual bool enableManualControl(std::string& message);
+    rokae::PowerState getPowerState();
+    virtual bool manualJointMove(std::size_t index, double delta, double speed,
+                         std::array<double, 6>& target, std::string& message);
+    virtual bool readCartesianPose(std::array<double, 6>& pose);
+    virtual bool manualCartesianMove(unsigned axis, unsigned frame, double delta,
+                                    double linear_speed, double angular_speed,
+                                    std::array<double, 6>& target, std::string& message);
+    // Read-only preflight: never resets, appends, starts, or stops a motion.
+    bool previewManualCartesian(unsigned axis, unsigned frame, double delta,
+                               double linear_speed, double angular_speed,
+                               std::array<double, 6>& target, std::string& message);
+    virtual bool stopManualMotion(std::string& message);
     
     /**
      * @brief 读取当前笛卡尔位置
@@ -108,6 +123,9 @@ public:
     rokae::OperationState GetRobotState();
 
 private:
+    bool prepareManualCartesian(unsigned axis, unsigned frame, double delta,
+                               double linear_speed, double angular_speed,
+                               std::array<double,6>& target, std::string& message, bool execute);
     /**
      * @brief 非实时模式发送关节命令
      * @param joints 6 个关节的目标角度（弧度）
@@ -132,6 +150,11 @@ private:
     std::atomic<bool> is_connected_{false};
     std::atomic<bool> is_rt_mode_{false};
     std::atomic<bool> nrt_executing_{false};
+    bool manual_pending_ = false;
+    bool manual_control_activated_ = false;
+    std::array<double, 6> manual_target_{};
+    bool manual_cartesian_pending_ = false;
+    std::array<double, 6> manual_pose_target_{};
     std::string current_cmd_id_;
     
    

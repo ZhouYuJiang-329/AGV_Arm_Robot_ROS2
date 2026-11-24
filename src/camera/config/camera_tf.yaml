@@ -1,6 +1,6 @@
 # 相机 TF 配置
-# 描述相机相对于机械臂末端 (arm1_tool_link) 的位姿
-# 标定结果来自 moveit_calibration (Eye-in-Hand)
+# Astra S 眼在手上标定候选值，来自 handeye_sessions/20261124_110043_824981
+# 21 组训练样本；棋盘格一致性平移 RMS 12.7 mm，旋转 RMS 1.18°；尚无独立验证样本。
 
 astraS_camera:
   ros__parameters:
@@ -11,19 +11,11 @@ astraS_camera:
     color_frame_id: "camera_color_frame"
     depth_frame_id: "camera_depth_frame"
 
-    # 相机位置 [x, y, z]（单位：米）
-    # 标定结果：根据 H_Camera2Gripper 矩阵，单位转换为米
-    # tf_translation: [-0.02387625563651477, -0.21528082955053, 0.1417563668616137]
-    # tf_translation: [0.023876, 0.215281, 0.141756]
-    # 由 calibrateHandEye.txt @ 2026-09-10 11:04 自动转换
-    tf_translation: [0.01744640718, 0.2244313438, 0.1413857399]
+    # T_tool_camera 平移 [x, y, z]（单位：米）
+    tf_translation: [0.00034990416286951286, 0.24501022005523215, 0.09413249506183813]
 
-    # 相机姿态 [qx, qy, qz, qw]（四元数）  xyzw
-    # 标定结果：根据 H_Camera2Gripper 矩阵计算的四元数
-    # tf_rotation: [-0.7471245924757696, 0.001092551759065305, -0.006055558078383331, 0.6646555347433197]
-    # 由 calibrateHandEye.txt @ 2026-09-10 11:04 自动转换
-    tf_rotation: [-0.01727237949, -0.6919024299, 0.7215678949, 0.01767669241]    # xyzw
-   
+    # 相机姿态 [qx, qy, qz, qw]（四元数，xyzw）
+    tf_rotation: [-0.0008575234223652642, -0.6740807771538863, 0.73736528016426, 0.043667082951293686]
 
     # 旧默认值（标定前使用）：
     # tf_translation: [0.05, 0.0, 0.05]

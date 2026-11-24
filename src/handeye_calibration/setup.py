@@ -8,6 +8,8 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/handeye_calibration']),
         ('share/handeye_calibration', ['package.xml', 'README.md']),
         ('share/handeye_calibration/docs', ['docs/gui_preview.png']),
+        ('share/handeye_calibration/launch', ['launch/arm2_manual_hardware.launch.py']),
+        ('share/handeye_calibration/config', ['config/manual_controllers.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,

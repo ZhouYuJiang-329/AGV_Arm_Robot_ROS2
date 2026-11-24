@@ -1,0 +1,9 @@
+# Zero-based joint index, signed finite step (rad), per-command joint speed fraction.
+uint8 joint_index
+float64 delta_radians
+float64 speed_scale
+---
+# Success means accepted by the SDK, not that physical motion has completed.
+bool success
+string message
+float64[6] target_positions

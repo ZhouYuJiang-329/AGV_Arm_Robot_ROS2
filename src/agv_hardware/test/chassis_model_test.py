@@ -17,9 +17,14 @@ def main():
                   "agv_init_do_id": "3", "agv_init_do_status": "false",
                   "agv_init_relocate": "false"}
     declarations = {arg.attrib["name"] for arg in launch.findall("arg")}
-    command = launch.find("./node[@pkg='robot_state_publisher']/param").attrib["value"]
     assert set(parameters) <= declarations
-    assert all(f"{key}:=$(var {key})" in command for key in parameters)
+    description = launch.find("./include[@file='$(find-pkg-share agv_description)/launch/robot_description.launch.py']")
+    if description is not None:
+        forwarded = {arg.attrib['name']: arg.attrib['value'] for arg in description.findall('arg')}
+        assert all(forwarded.get(key) == f'$(var {key})' for key in parameters)
+    else:
+        command = launch.find("./node[@pkg='robot_state_publisher']/param").attrib["value"]
+        assert all(f"{key}:=$(var {key})" in command for key in parameters)
     assert not any(node.attrib.get("exec") == "robot_move_node" for node in launch.findall("node"))
     model = str(source / "agv_description/urdf/agv_robot.urdf.xacro")
     default = ET.fromstring(subprocess.check_output([sys.argv[3], model]))

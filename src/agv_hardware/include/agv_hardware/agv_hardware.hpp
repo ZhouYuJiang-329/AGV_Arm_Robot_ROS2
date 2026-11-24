@@ -15,6 +15,13 @@
 
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/empty.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+#include <std_srvs/srv/set_bool.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <arm_manual_interfaces/srv/jog_joint.hpp>
+#include <arm_manual_interfaces/srv/jog_cartesian.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
 #include <tf2_ros/transform_listener.h>
@@ -23,6 +30,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <array>
 #include <memory>
 #include <mutex>
@@ -126,6 +134,17 @@ private:
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr joint_cmd_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr cartesian_cmd_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr cartesian_path_sub_;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr manual_feedback_pub_;
+    rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr manual_power_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr manual_pose_pub_;
+    rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr manual_enable_srv_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr manual_stop_srv_, manual_logs_srv_;
+    rclcpp::Service<arm_manual_interfaces::srv::JogJoint>::SharedPtr manual_jog_srv_;
+    rclcpp::Service<arm_manual_interfaces::srv::JogCartesian>::SharedPtr manual_cartesian_srv_, manual_cartesian_preview_srv_;
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr manual_heartbeat_sub_;
+    rclcpp::TimerBase::SharedPtr manual_watchdog_;
+    std::atomic<bool> manual_mode_{false};
+    std::chrono::steady_clock::time_point manual_heartbeat_;
 
     std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
     std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

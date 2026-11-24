@@ -57,6 +57,21 @@ bool loadChassisConfig(const std::unordered_map<std::string, std::string>& param
     };
     try
     {
+        read("robot_ip", [&](const std::string& text) {
+            in_addr ip{};
+            if (inet_pton(AF_INET, text.c_str(), &ip) != 1) throw std::invalid_argument("robot_ip");
+            candidate.robot_ip = text;
+        });
+        read("local_ip", [&](const std::string& text) {
+            in_addr ip{};
+            if (text == "auto") { candidate.local_ip.clear(); return; }
+            if (!text.empty() && inet_pton(AF_INET, text.c_str(), &ip) != 1)
+                throw std::invalid_argument("local_ip");
+            candidate.local_ip = text;
+        });
+        read("manual_start_unpowered", [&](const std::string& s) {
+            candidate.manual_start_unpowered = boolean(s);
+        });
         read("chassis_ip", [&](const std::string& text) { candidate.chassis_ip = text; });
         in_addr address{};
         if (inet_pton(AF_INET, candidate.chassis_ip.c_str(), &address) != 1)

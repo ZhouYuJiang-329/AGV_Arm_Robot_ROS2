@@ -41,6 +41,104 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
     cartesian_pose_pub_ = cmd_node_->create_publisher<std_msgs::msg::Float64MultiArray>("arm_cartesian_pose", 10);
     click_point_pub_ = cmd_node_->create_publisher<geometry_msgs::msg::PointStamped>("/click_point", 10);
     arm_state_pub_ = cmd_node_->create_publisher<std_msgs::msg::Int32>("arm_operation_state", 10);
+    manual_feedback_pub_ = cmd_node_->create_publisher<sensor_msgs::msg::JointState>(
+        "/arm2_manual/joint_states", rclcpp::SensorDataQoS());
+    manual_power_pub_ = cmd_node_->create_publisher<std_msgs::msg::Int32>("/arm2_manual/power_state", 1);
+    manual_pose_pub_ = cmd_node_->create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/arm2_manual/tcp_pose", rclcpp::SensorDataQoS());
+    manual_enable_srv_ = cmd_node_->create_service<std_srvs::srv::SetBool>(
+        "/arm2_manual/enable", [this](const std::shared_ptr<std_srvs::srv::SetBool::Request> req,
+                                    std::shared_ptr<std_srvs::srv::SetBool::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            try {
+                if (!accept_commands_.load() || !arm_active_) {
+                    res->message = "机械臂硬件未激活"; return;
+                }
+                if (req->data) {
+                    res->success = robot_controller_->enableManualControl(res->message);
+                    if (res->success) {
+                        manual_mode_.store(true);
+                        manual_heartbeat_ = std::chrono::steady_clock::now();
+                        res->message = "手动控制已使能，其他机械臂命令入口暂时关闭";
+                    }
+                } else {
+                    res->success = !manual_mode_.load() || robot_controller_->stopManualMotion(res->message);
+                    if (res->success) manual_mode_.store(false);
+                }
+            } catch (const std::exception& e) { res->success = false; res->message = e.what(); }
+        });
+    manual_jog_srv_ = cmd_node_->create_service<arm_manual_interfaces::srv::JogJoint>(
+        "/arm2_manual/jog", [this](const std::shared_ptr<arm_manual_interfaces::srv::JogJoint::Request> req,
+                                 std::shared_ptr<arm_manual_interfaces::srv::JogJoint::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            try {
+                if (!accept_commands_.load() || !manual_mode_.load() ||
+                    std::chrono::steady_clock::now() - manual_heartbeat_ > std::chrono::seconds(1)) {
+                    res->message = "手动控制未使能或控制端心跳已超时"; return;
+                }
+                res->success = robot_controller_->manualJointMove(req->joint_index, req->delta_radians,
+                    req->speed_scale, res->target_positions, res->message);
+            } catch (const std::exception& e) { res->success = false; res->message = e.what(); }
+        });
+    manual_cartesian_srv_ = cmd_node_->create_service<arm_manual_interfaces::srv::JogCartesian>(
+        "/arm2_manual/cartesian", [this](const std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Request> req,
+                                       std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            try {
+                if (!accept_commands_.load() || !manual_mode_.load() ||
+                    std::chrono::steady_clock::now()-manual_heartbeat_>std::chrono::seconds(1)) {
+                    res->message="手动控制未使能或心跳超时"; return;
+                }
+                res->success=robot_controller_->manualCartesianMove(req->axis,req->frame,req->delta,
+                    req->linear_speed_m_s,req->angular_speed_rad_s,res->target_pose,res->message);
+                if (!res->success) RCLCPP_WARN(cmd_node_->get_logger(), "笛卡尔请求被拒绝: %s", res->message.c_str());
+            } catch (const std::exception& e) { res->success=false; res->message=e.what(); }
+        });
+    manual_cartesian_preview_srv_ = cmd_node_->create_service<arm_manual_interfaces::srv::JogCartesian>(
+        "/arm2_manual/cartesian_preview", [this](const std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Request> req,
+                                               std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            try {
+                if (!accept_commands_.load() || !arm_active_) { res->message="机械臂硬件未激活"; return; }
+                res->success=robot_controller_->previewManualCartesian(req->axis,req->frame,req->delta,
+                    req->linear_speed_m_s,req->angular_speed_rad_s,res->target_pose,res->message);
+                if (!res->success) RCLCPP_WARN(cmd_node_->get_logger(), "笛卡尔请求被拒绝: %s", res->message.c_str());
+            } catch (const std::exception& e) { res->success=false; res->message=e.what(); }
+        });
+    manual_logs_srv_ = cmd_node_->create_service<std_srvs::srv::Trigger>(
+        "/arm2_manual/controller_logs", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                                            std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            if (!arm_active_) { res->message="机械臂硬件未激活"; return; }
+            std::error_code error;
+            const auto entries=robot_controller_->robot_->queryControllerLog(10,{},error);
+            res->success=!error;
+            if (error) res->message=error.message();
+            for (const auto& entry:entries) res->message+=entry.timestamp+" #"+std::to_string(entry.id)+" "+entry.content+" "+entry.repair+"\n";
+        });
+    manual_stop_srv_ = cmd_node_->create_service<std_srvs::srv::Trigger>(
+        "/arm2_manual/stop", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                                  std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            try {
+                if (!manual_mode_.load()) { res->message = "当前没有手动控制权"; return; }
+                res->success = robot_controller_->stopManualMotion(res->message);
+            } catch (const std::exception& e) { res->success = false; res->message = e.what(); }
+        });
+    manual_heartbeat_sub_ = cmd_node_->create_subscription<std_msgs::msg::Empty>(
+        "/arm2_manual/heartbeat", 1, [this](const std_msgs::msg::Empty::SharedPtr) {
+            manual_heartbeat_ = std::chrono::steady_clock::now();
+        });
+    manual_watchdog_ = cmd_node_->create_wall_timer(std::chrono::milliseconds(200), [this]() {
+        if (!manual_mode_.load() ||
+            std::chrono::steady_clock::now() - manual_heartbeat_ <= std::chrono::seconds(1)) return;
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        std::string message;
+        try {
+            if (robot_controller_->stopManualMotion(message)) manual_mode_.store(false);
+            RCLCPP_WARN(cmd_node_->get_logger(), "手动控制心跳超时: %s", message.c_str());
+        } catch (const std::exception& e) { RCLCPP_ERROR(cmd_node_->get_logger(), "%s", e.what()); }
+    });
 
     // 2. 关节指令订阅者
     joint_cmd_sub_ = cmd_node_->create_subscription<std_msgs::msg::Float64MultiArray>(
@@ -50,6 +148,7 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                 std::array<double, 6> target;
                 std::copy(msg->data.begin(), msg->data.end(), target.begin());
                 std::lock_guard<std::mutex> lock(io_mutex_);
+                if (manual_mode_.load() || config_.manual_start_unpowered) return;
                 RCLCPP_INFO(cmd_node_->get_logger(), "收到关节指令，正在下发...");
                 robot_controller_->sendJointCommand(target);
             }
@@ -65,6 +164,7 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                 std::copy(msg->data.begin(), msg->data.end(), p.begin());
                 std::vector<std::array<double, 6>> points = {p};
                 std::lock_guard<std::mutex> lock(io_mutex_);
+                if (manual_mode_.load() || config_.manual_start_unpowered) return;
                 RCLCPP_INFO(cmd_node_->get_logger(), 
                     "内容: [%.3f, %.3f, %.3f, %.3f, %.3f, %.3f]", 
                     p[0], p[1], p[2], p[3], p[4], p[5]);
@@ -111,6 +211,7 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
 
             if (!cartesian_path.empty()) {
                 std::lock_guard<std::mutex> lock(io_mutex_);
+                if (manual_mode_.load() || config_.manual_start_unpowered) return;
                 RCLCPP_INFO(cmd_node_->get_logger(), "下发整条规划轨迹，共 %zu 个点", cartesian_path.size());
                 for(int i=0; i<cartesian_path.size(); i++){
                     robot_controller_->sendCartesianCommand({cartesian_path[i]}, "linear", 100.0);
@@ -171,12 +272,14 @@ void AgvHardwareInterface::startCommandProcessing()
     // 停止后的ASIO对象不复用，每轮激活都创建新的包装实例。
     {
         std::lock_guard<std::mutex> lock(io_mutex_);
+        if (!config_.manual_start_unpowered) {
         ws_client_ = std::make_unique<agv_protocol::WebSocketClientWrapper>(
             config_.server_uri, config_.reconnect_interval_ms);
         ws_server_ =
             std::make_unique<agv_protocol::WebSocketServerWrapper>(config_.local_server_port);
         ws_client_->setMessageHandler([this](const std::string& message)
                                       { handleCommand(message); });
+        }
     }
     executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
     executor_->add_node(cmd_node_);
@@ -195,13 +298,14 @@ void AgvHardwareInterface::startCommandProcessing()
                 RCLCPP_ERROR(rclcpp::get_logger("AgvHardware"), "Executor异常: %s", e.what());
             }
         });
-    ws_server_->start();
-    ws_client_->start();
+    if (ws_server_) ws_server_->start();
+    if (ws_client_) ws_client_->start();
 }
 
 void AgvHardwareInterface::stopCommandProcessing()
 {
     accept_commands_.store(false);
+    manual_mode_.store(false);
     // join时不持有底盘锁，以便在途命令能够完成。
     if (ws_client_)
         ws_client_->stop();
@@ -324,10 +428,41 @@ hardware_interface::return_type AgvHardwareInterface::read(const rclcpp::Time& /
                                                            const rclcpp::Duration& /*period*/)
 {
     // 1. 更新硬件状态
+    bool feedback_valid = false;
+    bool pose_valid = false;
+    auto operation_state = rokae::OperationState::unknown;
+    auto power_state = rokae::PowerState::unknown;
     {
         std::lock_guard<std::mutex> lock(io_mutex_);
-        joint_positions_ = robot_controller_->getJointPositions();
-        posture_positions_ = robot_controller_->getPosturePositions();
+        feedback_valid = robot_controller_->readJointPositions(joint_positions_);
+        pose_valid = robot_controller_->readCartesianPose(posture_positions_);
+        operation_state = robot_controller_->GetRobotState();
+        power_state = robot_controller_->getPowerState();
+    }
+    if (feedback_valid && manual_feedback_pub_) {
+        sensor_msgs::msg::JointState feedback;
+        feedback.header.stamp = cmd_node_->now();
+        feedback.name = {"arm2_joint1", "arm2_joint2", "arm2_joint3", "arm2_joint4", "arm2_joint5", "arm2_joint6"};
+        feedback.position.assign(joint_positions_.begin(), joint_positions_.end());
+        manual_feedback_pub_->publish(feedback);
+    }
+    if (manual_power_pub_) {
+        std_msgs::msg::Int32 power;
+        power.data = static_cast<int>(power_state);
+        manual_power_pub_->publish(power);
+    }
+    if (pose_valid && manual_pose_pub_) {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.header.stamp=cmd_node_->now();
+        pose.header.frame_id="sdk_reference";
+        pose.pose.position.x=posture_positions_[0];
+        pose.pose.position.y=posture_positions_[1];
+        pose.pose.position.z=posture_positions_[2];
+        tf2::Quaternion rotation;
+        rotation.setRPY(posture_positions_[3],posture_positions_[4],posture_positions_[5]);
+        pose.pose.orientation.x=rotation.x(); pose.pose.orientation.y=rotation.y();
+        pose.pose.orientation.z=rotation.z(); pose.pose.orientation.w=rotation.w();
+        manual_pose_pub_->publish(pose);
     }
     
     // 3. 实时发布到 ROS 2 话题 (无论网络状态如何)
@@ -345,7 +480,7 @@ hardware_interface::return_type AgvHardwareInterface::read(const rclcpp::Time& /
     // 发布机械臂操作状态
     if (arm_state_pub_) {
         auto state_msg = std_msgs::msg::Int32();
-        state_msg.data = static_cast<int32_t>(robot_controller_->GetRobotState());
+        state_msg.data = static_cast<int32_t>(operation_state);
         arm_state_pub_->publish(state_msg);
     }
 
@@ -427,7 +562,11 @@ void AgvHardwareInterface::handleCommand(const std::string& json_str)
     // 2. 处理急停
     if (cmd.emergency_stop) {
         std::cout << "[AgvHardware] 触发急停" << std::endl;
-        robot_controller_->deactivate();
+        {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            manual_mode_.store(false);
+            robot_controller_->deactivate();
+        }
         ws_client_->send(command_parser_.buildCommandResponse("system", "emergency_stop", true));
         return;
     }
@@ -440,9 +579,13 @@ void AgvHardwareInterface::handleCommand(const std::string& json_str)
         }
 
         bool success = true;
+        std::unique_lock<std::mutex> arm_lock(io_mutex_);
+        if (manual_mode_.load() || config_.manual_start_unpowered) {
+            ws_client_->send(command_parser_.buildCommandResponse(arm_cmd.arm_id, arm_cmd.command, false));
+            continue;
+        }
         if (arm_cmd.is_joint_command) {
             if (config_.rt_mode) {
-                std::lock_guard<std::mutex> lock(io_mutex_);
                 joint_commands_ = arm_cmd.parameters;
             } else {
                 robot_controller_->sendJointCommand(arm_cmd.parameters);
@@ -457,6 +600,7 @@ void AgvHardwareInterface::handleCommand(const std::string& json_str)
                 robot_controller_->sendCartesianCommand(points, move_type, arm_cmd.speed * 10.0);
             }
         }
+        arm_lock.unlock();
 
         // 等待非实时运动完成并反馈
         // if (success && cmd.header.msg_type == "command" && !config_.rt_mode) {

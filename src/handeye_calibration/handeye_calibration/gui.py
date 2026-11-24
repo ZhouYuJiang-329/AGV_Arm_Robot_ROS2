@@ -6,13 +6,14 @@ from pathlib import Path
 import signal
 import sys
 import time
+import math
 
 import numpy as np
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QGroupBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
     QSizePolicy, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -102,6 +103,9 @@ class CalibrationWindow(QMainWindow):
         self._busy = False
         self._ready = False
         self._closing = False
+        self._stop_after_motion = False
+        self._arm_state = {}
+        self._last_arm_error = ''
         self._sample_view = False
         self._health = {}
         self._render_times = deque(maxlen=120)
@@ -187,6 +191,12 @@ class CalibrationWindow(QMainWindow):
         form.addRow(self.reliable)
         self.output = QLineEdit(str(Path.home() / 'handeye_sessions'))
         form.addRow('会话保存目录', self.output)
+        for key, title, default in [
+            ('arm_service_prefix', '机械臂手动服务前缀', '/arm2_manual'),
+            ('arm_feedback_topic', '实际关节反馈话题', '/arm2_manual/joint_states'),
+        ]:
+            self.fields[key] = QLineEdit(default)
+            form.addRow(title, self.fields[key])
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.settings)
@@ -264,6 +274,123 @@ class CalibrationWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 0, 0, 0)
+        arm_status = QGroupBox('ARM 02 · 实际状态')
+        status_layout = QVBoxLayout(arm_status)
+        self.arm_status_label = QLabel('等待实际关节反馈与驱动服务')
+        self.arm_status_label.setWordWrap(True)
+        status_layout.addWidget(self.arm_status_label)
+        self.arm_stop_button = QPushButton('停止当前运动 / 释放手动控制')
+        self.arm_stop_button.setStyleSheet('background: #8b343d; border-color: #d35d67;')
+        self.arm_stop_button.clicked.connect(self.request_arm_stop)
+        status_layout.addWidget(self.arm_stop_button)
+        layout.addWidget(arm_status)
+        self.arm_tabs = QTabWidget()
+        control = QWidget()
+        control_layout = QVBoxLayout(control)
+        self.arm_enable_box = QCheckBox('使能 arm2 手动控制')
+        self.arm_enable_box.setToolTip('专用标定驱动在此操作后才切换控制模式并上电；不会自动发送关节步进')
+        self.arm_enable_box.toggled.connect(lambda value: self.command('arm_enable', value))
+        control_layout.addWidget(self.arm_enable_box)
+        self.motion_tabs = QTabWidget()
+        control_layout.addWidget(self.motion_tabs)
+        joint_page = QWidget()
+        joint_layout = QVBoxLayout(joint_page)
+        self.motion_tabs.addTab(joint_page, '关节')
+        options = QHBoxLayout()
+        self.joint_step = QDoubleSpinBox()
+        self.joint_step.setRange(0.1, 5.0)
+        self.joint_step.setValue(3.0)
+        self.joint_step.setSuffix(' °/步')
+        self.joint_speed = QSpinBox()
+        self.joint_speed.setRange(1, 100)
+        self.joint_speed.setValue(5)
+        self.joint_speed.setSuffix(' % 关节速度')
+        self.joint_speed.setToolTip('单条关节指令的速度比例；实际速度还受驱动在线调速和控制器限制影响')
+        options.addWidget(self.joint_step)
+        options.addWidget(self.joint_speed)
+        joint_layout.addLayout(options)
+        self.joint_labels, self.jog_buttons = [], []
+        for index in range(6):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(f'J{index+1}'))
+            position = QLabel('— °')
+            self.joint_labels.append(position)
+            row.addWidget(position, 1)
+            for direction, text in [(-1, '−'), (1, '+')]:
+                button = QPushButton(text)
+                button.setFixedWidth(48)
+                button.setStyleSheet('padding: 4px 8px;')
+                button.clicked.connect(lambda checked=False, i=index, d=direction: self.jog_joint(i, d))
+                self.jog_buttons.append(button)
+                row.addWidget(button)
+            joint_layout.addLayout(row)
+        cart_page = QWidget()
+        cart_layout = QVBoxLayout(cart_page)
+        self.motion_tabs.addTab(cart_page, '笛卡尔')
+        self.cartesian_frame = QComboBox()
+        self.cartesian_frame.addItems(['SDK 基座坐标系', 'SDK 工具(TCP)坐标系'])
+        cart_layout.addWidget(self.cartesian_frame)
+        form = QGridLayout()
+        form.addWidget(QLabel('平移'), 0, 0)
+        form.addWidget(QLabel('旋转'), 0, 1)
+        self.cartesian_settings = []
+        for attr, label, minimum, maximum, default, suffix in [
+            ('cartesian_step', '平移步长', 0.1, 5, 5.0, ' mm'),
+            ('cartesian_angle', '旋转步长', 0.1, 2, 0.5, ' °'),
+            ('cartesian_speed', '平移速度', 0.1, 300, 20, ' mm/s'),
+            ('cartesian_rot_speed', '旋转速度', 0.1, 90, 5.0, ' °/s'),
+        ]:
+            spin = QDoubleSpinBox()
+            spin.setRange(minimum, maximum)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.1)
+            spin.setValue(default)
+            spin.setSuffix(suffix)
+            setattr(self, attr, spin)
+            self.cartesian_settings.append(spin)
+            index = len(self.cartesian_settings)-1
+            spin.setPrefix('步长 ' if index < 2 else '速度 ')
+            spin.setToolTip(label)
+            form.addWidget(spin, 1+index//2, index%2)
+        cart_layout.addLayout(form)
+        speed_note = QLabel('指令速度直接下发；专用标定驱动在线调速100%，实际受控制器限速和加减速影响。')
+        speed_note.setWordWrap(True)
+        cart_layout.addWidget(speed_note)
+        self.cartesian_buttons = []
+        axes_grid = QGridLayout()
+        for axis, name in enumerate(['X', 'Y', 'Z', 'Rx', 'Ry', 'Rz']):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(name), 1)
+            for direction, text in [(-1, '−'), (1, '+')]:
+                button = QPushButton(text)
+                button.setFixedWidth(48)
+                button.setStyleSheet('padding: 4px 8px;')
+                button.clicked.connect(lambda checked=False, a=axis, d=direction: self.jog_cartesian(a, d))
+                self.cartesian_buttons.append(button)
+                row.addWidget(button)
+            axes_grid.addLayout(row, axis%3, axis//3)
+        cart_layout.addLayout(axes_grid)
+        self.sdk_pose_label = QLabel('SDK TCP：等待实际位姿')
+        self.sdk_pose_label.setWordWrap(True)
+        self.sdk_pose_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cart_layout.addWidget(self.sdk_pose_label)
+        frame_note = QLabel('绕所选坐标轴、以当前TCP为中心旋转。TCP采用 SDK 当前工具配置；关节页显示标定用TF。')
+        frame_note.setWordWrap(True)
+        cart_layout.addWidget(frame_note)
+        self.arm_pose_label = QLabel('末端位姿：等待 TF')
+        self.arm_pose_label.setWordWrap(True)
+        self.arm_pose_label.setMinimumHeight(65)
+        self.arm_pose_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        joint_layout.addWidget(self.arm_pose_label)
+        note = QLabel('每次点击移动一个步长；此处不做碰撞规划。软件停止不替代实体急停。')
+        note.setWordWrap(True)
+        note.setObjectName('subtitle')
+        control_layout.addWidget(note)
+        control_layout.addStretch()
+        control_scroll = QScrollArea()
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setWidget(control)
+        self.arm_tabs.addTab(control_scroll, '机械臂控制')
         workflow = QGroupBox('02  采集与求解')
         actions = QVBoxLayout(workflow)
         counts = QHBoxLayout()
@@ -293,7 +420,6 @@ class CalibrationWindow(QMainWindow):
         hint.setWordWrap(True)
         hint.setObjectName('subtitle')
         actions.addWidget(hint)
-        layout.addWidget(workflow)
         results = QGroupBox('03  标定结果')
         result_layout = QVBoxLayout(results)
         self.result_label = QLabel('等待求解\n\n采集训练数据和独立验证数据后，点击「计算手眼标定」。')
@@ -313,8 +439,49 @@ class CalibrationWindow(QMainWindow):
         note.setWordWrap(True)
         note.setObjectName('subtitle')
         result_layout.addWidget(note)
-        layout.addWidget(results, 1)
+        self.result_panel = results
+        self.arm_tabs.addTab(results, '标定结果')
+        layout.addWidget(self.arm_tabs, 1)
+        layout.addWidget(workflow)
         return panel
+
+    def jog_joint(self, index, direction):
+        self.command('arm_jog', {'index': index,
+                                'delta': math.radians(self.joint_step.value()) * direction,
+                                'speed': self.joint_speed.value() / 100.0})
+
+    def jog_cartesian(self, axis, direction):
+        delta = (self.cartesian_step.value()/1000 if axis < 3
+                 else math.radians(self.cartesian_angle.value())) * direction
+        self.command('arm_cartesian', {'axis': axis,
+            'frame': self.cartesian_frame.currentIndex(), 'delta': delta,
+            'linear_speed': self.cartesian_speed.value()/1000,
+            'angular_speed': math.radians(self.cartesian_rot_speed.value())})
+
+    def request_arm_stop(self):
+        if self.worker is not None:
+            self.worker.submit('arm_stop')
+            self.phase.setText('正在停止机械臂…')
+
+    def on_arm_state(self, state):
+        error = state.get('last_error', '')
+        if error and error != self._last_arm_error:
+            self.notify(error, False)
+        self._last_arm_error = error
+        self._arm_state = state
+        self.arm_enable_box.blockSignals(True)
+        self.arm_enable_box.setChecked(state.get('enabled', False))
+        self.arm_enable_box.blockSignals(False)
+        positions = state.get('positions_deg')
+        for index, label in enumerate(self.joint_labels):
+            label.setText(f'{positions[index]:.3f} °' if positions is not None else '— °')
+        self.arm_status_label.setText(state.get('message', '等待实际反馈'))
+        self.sdk_pose_label.setText(state.get('sdk_pose_text', 'SDK TCP：等待实际位姿'))
+        self.arm_pose_label.setText(state.get('pose_text', '末端位姿：等待 TF'))
+        self.update_controls()
+        if self._stop_after_motion and not state.get('busy') and not state.get('owned'):
+            self._stop_after_motion = False
+            self.stop_session()
 
     def config(self):
         config = {key: field.text().strip() if isinstance(field, QLineEdit) else field.value()
@@ -349,6 +516,8 @@ class CalibrationWindow(QMainWindow):
         self.worker = worker
         self._ready = False
         self._busy = True
+        self._arm_state = {}
+        self._stop_after_motion = False
         self._health = {}
         self._render_times.clear()
         self._display_age = None
@@ -360,6 +529,7 @@ class CalibrationWindow(QMainWindow):
         self.render_result(None)
         worker.snapshot.connect(self.on_snapshot)
         worker.health.connect(self.on_health)
+        worker.arm_state.connect(self.on_arm_state)
         worker.completed.connect(self.on_completed)
         worker.ready.connect(self.on_ready)
         worker.failed.connect(lambda message: self.notify(message, False))
@@ -370,6 +540,13 @@ class CalibrationWindow(QMainWindow):
 
     def stop_session(self):
         if self.worker is not None:
+            self.worker.submit('arm_stop')
+            if self.worker.session_path is None and (self._arm_state.get('busy') or
+                    self._arm_state.get('owned') or self._arm_state.get('enabled') or self._busy):
+                self._stop_after_motion = True
+                self.phase.setText('等待机械臂停止并释放控制…')
+                self.update_controls()
+                return
             self._ready = False
             self.worker.requestInterruption()
             self.phase.setText('正在停止…')
@@ -378,6 +555,7 @@ class CalibrationWindow(QMainWindow):
     def on_ready(self):
         self._ready = True
         self._busy = False
+        self._arm_state = {}
         offline = self.snapshot_data and self.snapshot_data['offline']
         self.phase.setText('历史会话 · 离线复算' if offline else '实时会话 · 等待采样')
         self.notify('历史会话已打开，可检查样本并重新求解。' if offline else
@@ -389,6 +567,7 @@ class CalibrationWindow(QMainWindow):
         self.worker = None
         self._ready = False
         self._busy = False
+        self._arm_state = {}
         self.phase.setText('会话已停止 · 数据已保留')
         self.on_health({})
         self.update_controls()
@@ -452,6 +631,8 @@ class CalibrationWindow(QMainWindow):
         self.training_count.setText(f'{counts["training"]} / 20')
         self.validation_count.setText(f'{counts["validation"]} / 5')
         self.render_result(data['report'])
+        if data['report'] is not None:
+            self.arm_tabs.setCurrentWidget(self.result_panel)
         self.update_controls()
 
     def render_result(self, report):
@@ -556,6 +737,8 @@ class CalibrationWindow(QMainWindow):
         available = active and self._ready and not self._busy
         offline = bool(self.snapshot_data and self.snapshot_data['offline'])
         capture_ready = available and not offline and self._health.get('capture_ready', False)
+        available = available and not self._stop_after_motion
+        capture_ready = capture_ready and available and self._arm_state.get('stationary', False)
         self.settings.setEnabled(not active)
         self.start_button.setEnabled(not active)
         self.open_button.setEnabled(not active)
@@ -569,6 +752,20 @@ class CalibrationWindow(QMainWindow):
         self.export_button.setEnabled(bool(self.candidate) and not self._busy)
         self.live_button.setEnabled(active and not offline)
         self.reconnect_button.setEnabled(available and not offline)
+        arm = self._arm_state
+        self.arm_enable_box.setEnabled(bool(available and not offline and arm.get('services_ready')
+                                           and (arm.get('fresh') or arm.get('owned')) and not arm.get('busy')))
+        can_jog = bool(available and not offline and arm.get('enabled') and arm.get('owned')
+                       and arm.get('stationary') and not arm.get('busy'))
+        for button in self.jog_buttons:
+            button.setEnabled(can_jog)
+        can_cartesian = can_jog and arm.get('cartesian_ready', False)
+        for widget in self.cartesian_buttons + self.cartesian_settings + [self.cartesian_frame]:
+            widget.setEnabled(can_cartesian)
+        self.joint_step.setEnabled(can_jog)
+        self.joint_speed.setEnabled(can_jog)
+        self.arm_stop_button.setEnabled(bool(active and not offline and
+                                            (arm.get('busy') or arm.get('owned') or self._busy)))
 
     def export_yaml(self):
         if not self.candidate:
@@ -587,7 +784,6 @@ class CalibrationWindow(QMainWindow):
     def closeEvent(self, event):
         if self.worker is not None:
             self._closing = True
-            self.setEnabled(False)
             self.stop_session()
             event.ignore()
         else:

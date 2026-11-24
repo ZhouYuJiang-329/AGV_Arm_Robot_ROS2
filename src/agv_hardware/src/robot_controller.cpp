@@ -1,4 +1,6 @@
 #include "agv_hardware/robot_controller.hpp"
+#include "agv_hardware/manual_joint_limits.hpp"
+#include "agv_hardware/manual_cartesian.hpp"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -90,12 +92,18 @@ rokae::OperationState RobotController::GetRobotState()
     catch (const std::exception& e) {
         std::cerr << "[RobotController] 获取机器人状态异常：" << e.what() << std::endl;
     }
+    return rokae::OperationState::unknown;
 }
 bool RobotController::activate()
 {
     if (!is_connected_) {
         std::cerr << "[RobotController] 未连接，无法激活" << std::endl;
         return false;
+    }
+    if (config_.manual_start_unpowered) {
+        if (config_.rt_mode) return false;
+        std::cout << "[RobotController] 标定只读连接就绪，等待操作者使能后上电" << std::endl;
+        return true;
     }
     
     try {
@@ -154,6 +162,9 @@ bool RobotController::activate()
 
 void RobotController::deactivate()
 {
+    if (config_.manual_start_unpowered && !manual_control_activated_) return;
+    manual_pending_ = false;
+    manual_cartesian_pending_ = false;
     try {
         if (is_rt_mode_ && rt_controller_) {
             rt_controller_->stopLoop();
@@ -181,9 +192,14 @@ void RobotController::deactivate()
 std::array<double, 6> RobotController::getJointPositions()
 {
     std::array<double, 6> positions{};
-    
+    readJointPositions(positions);
+    return positions;
+}
+
+bool RobotController::readJointPositions(std::array<double, 6>& positions)
+{
     if (!is_connected_) {
-        return positions;
+        return false;
     }
     
     try {
@@ -191,39 +207,243 @@ std::array<double, 6> RobotController::getJointPositions()
         auto joint_pos = robot_->jointPos(ec_);
         if (!ec_) {
             for (size_t i = 0; i < 6; ++i) {
+                if (!std::isfinite(joint_pos[i])) return false;
+            }
+            for (size_t i = 0; i < 6; ++i) {
                 positions[i] = joint_pos[i];
             }
+            return true;
         }
     }
     catch (const std::exception& e) {
         std::cerr << "[RobotController] 读取关节位置异常：" << e.what() << std::endl;
     }
     
-    return positions;
+    return false;
+}
+
+bool RobotController::manualReady(std::string& message)
+{
+    if (!is_connected_ || config_.rt_mode) {
+        message = "手动步进需要已激活的非实时SDK连接";
+        return false;
+    }
+    ec_.clear();
+    const auto state = robot_->operationState(ec_);
+    if (ec_ || state != rokae::OperationState::idle) {
+        message = "机械臂未处于空闲状态，或状态读取失败";
+        return false;
+    }
+    if (manual_pending_) {
+        if (manual_cartesian_pending_) {
+            std::array<double,6> pose;
+            if (!readCartesianPose(pose) || !manualPoseReached(pose,manual_pose_target_)) {
+                message="上一步笛卡尔运动尚未到位，请先停止或等待到位";
+                return false;
+            }
+        } else {
+        std::array<double, 6> actual;
+        if (!readJointPositions(actual)) { message = "无法确认上一步运动已完成"; return false; }
+        for (std::size_t i = 0; i < 6; ++i) {
+            if (std::abs(actual[i] - manual_target_[i]) > 0.0005) {
+                message = "上一步运动尚未到位，拒绝追加或覆盖指令";
+                return false;
+            }
+        }
+        }
+        manual_pending_ = false;
+        manual_cartesian_pending_ = false;
+    }
+    return true;
+}
+
+rokae::PowerState RobotController::getPowerState()
+{
+    if (!is_connected_) return rokae::PowerState::unknown;
+    ec_.clear();
+    const auto power = robot_->powerState(ec_);
+    return ec_ ? rokae::PowerState::unknown : power;
+}
+
+bool RobotController::enableManualControl(std::string& message)
+{
+    if (!manualReady(message)) return false;
+    if (config_.manual_start_unpowered) {
+        ec_.clear();
+        robot_->setMotionControlMode(rokae::MotionControlMode::NrtCommand, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        robot_->setOperateMode(rokae::OperateMode::automatic, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        robot_->setDefaultSpeed(config_.default_speed, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        // Explicit per-command speed is authoritative in the dedicated manual session.
+        // Configure only while idle and before enabling power, never during a move.
+        robot_->adjustSpeedOnline(1.0, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        manual_control_activated_ = true;
+        robot_->setPowerState(true, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+    }
+    if (getPowerState() != rokae::PowerState::on) {
+        message = "机械臂尚未上电，或安全条件不满足";
+        return false;
+    }
+    return true;
+}
+
+bool RobotController::manualJointMove(std::size_t index, double delta, double speed,
+                                     std::array<double, 6>& target, std::string& message)
+{
+    if (!manualReady(message)) return false;
+    if (getPowerState() != rokae::PowerState::on) {
+        message = "机械臂未上电，拒绝步进"; return false;
+    }
+    std::array<double, 6> current;
+    if (!readJointPositions(current)) { message = "实际关节读取失败"; return false; }
+    if (!manualJointTarget(current, index, delta, speed, target, message)) return false;
+    ec_.clear();
+    robot_->moveReset(ec_);
+    if (ec_) { message = ec_.message(); return false; }
+    rokae::JointPosition position;
+    position.joints.assign(target.begin(), target.end());
+    rokae::MoveAbsJCommand command(position);
+    command.jointSpeed = speed;
+    command.zone = 0.0;
+    robot_->moveAppend(command, current_cmd_id_, ec_);
+    if (ec_) { message = ec_.message(); return false; }
+    robot_->moveStart(ec_);
+    if (ec_) { message = ec_.message(); robot_->moveReset(ec_); return false; }
+    nrt_executing_ = true;
+    manual_target_ = target;
+    manual_pending_ = true;
+    manual_cartesian_pending_ = false;
+    message = "单步指令已接收，等待实际关节到位";
+    return true;
+}
+
+bool RobotController::stopManualMotion(std::string& message)
+{
+    if (!is_connected_ || config_.rt_mode) {
+        message = "没有可用的非实时机械臂连接"; return false;
+    }
+    ec_.clear();
+    robot_->stop(ec_);
+    if (ec_) { message = ec_.message(); return false; }
+    robot_->moveReset(ec_);
+    if (ec_) { message = ec_.message(); return false; }
+    nrt_executing_ = false;
+    manual_pending_ = false;
+    manual_cartesian_pending_ = false;
+    message = "停止与清空运动队列指令已发送，请以实际反馈确认停稳";
+    return true;
 }
 
 std::array<double, 6> RobotController::getPosturePositions()
 {
     std::array<double, 6> positions{};
-    
+    readCartesianPose(positions);
+    return positions;
+}
+
+bool RobotController::readCartesianPose(std::array<double,6>& positions)
+{
     if (!is_connected_) {
-        return positions;
+        return false;
     }
     
     try {
         ec_.clear();
         auto joint_pos = robot_->posture(rokae::CoordinateType::endInRef, ec_);
         if (!ec_) {
+            for (double value : joint_pos) if (!std::isfinite(value)) return false;
             for (size_t i = 0; i < 6; ++i) {
                 positions[i] = joint_pos[i];
             }
+            return true;
         }
     }
     catch (const std::exception& e) {
         std::cerr << "[RobotController] 读取关节位置异常：" << e.what() << std::endl;
     }
     
-    return positions;
+    return false;
+}
+
+bool RobotController::manualCartesianMove(unsigned axis, unsigned frame, double delta,
+    double linear_speed, double angular_speed, std::array<double,6>& target, std::string& message)
+{
+    return prepareManualCartesian(axis,frame,delta,linear_speed,angular_speed,target,message,true);
+}
+
+bool RobotController::previewManualCartesian(unsigned axis, unsigned frame, double delta,
+    double linear_speed, double angular_speed, std::array<double,6>& target, std::string& message)
+{
+    return prepareManualCartesian(axis,frame,delta,linear_speed,angular_speed,target,message,false);
+}
+
+bool RobotController::prepareManualCartesian(unsigned axis, unsigned frame, double delta,
+    double linear_speed, double angular_speed, std::array<double,6>& target, std::string& message, bool execute)
+{
+    if (!manualReady(message)) return false;
+    if (execute && getPowerState()!=rokae::PowerState::on) { message="机械臂未上电，拒绝笛卡尔步进"; return false; }
+    std::array<double,6> current, joints;
+    if (!readCartesianPose(current) || !readJointPositions(joints)) { message="实际位姿读取失败"; return false; }
+    ec_.clear();
+    auto tool=robot_->toolset(ec_);
+    if (ec_) { message=ec_.message(); return false; }
+    const auto base=robot_->baseFrame(ec_);
+    if (ec_) { message=ec_.message(); return false; }
+    std::array<double,6> ref;
+    for (int i=0;i<3;++i) { ref[i]=tool.ref.trans[i]; ref[i+3]=tool.ref.rpy[i]; }
+    const Eigen::Matrix3d basis=sdkPoseMatrix(ref).block<3,3>(0,0).transpose()*sdkPoseMatrix(base).block<3,3>(0,0);
+    if (!manualCartesianTarget(current,basis,axis,frame,delta,linear_speed,angular_speed,target,message)) return false;
+    auto goal=robot_->cartPosture(rokae::CoordinateType::endInRef,ec_);
+    if (ec_) { message=ec_.message(); return false; }
+    const Eigen::Matrix4d start=sdkPoseMatrix(current), finish=sdkPoseMatrix(target);
+    auto model=robot_->model();
+    auto previous = joints;
+    // Check five points on the short straight/rotational path using the active toolset.
+    for (int sample=1;sample<=5;++sample) {
+        const double u=sample/5.0;
+        Eigen::Matrix4d waypoint=Eigen::Matrix4d::Identity();
+        waypoint.block<3,1>(0,3)=(1-u)*start.block<3,1>(0,3)+u*finish.block<3,1>(0,3);
+        waypoint.block<3,3>(0,0)=Eigen::Quaterniond(start.block<3,3>(0,0)).slerp(
+            u,Eigen::Quaterniond(finish.block<3,3>(0,0))).toRotationMatrix();
+        const auto pose=sdkMatrixPose(waypoint);
+        for (int i=0;i<3;++i) { goal.trans[i]=pose[i]; goal.rpy[i]=pose[i+3]; }
+        const auto solution=model.calcIk(goal,tool,ec_);
+        if (ec_) { message="SDK逆解失败："+ec_.message(); return false; }
+        if (!manualCartesianJointCheck(joints,solution,&message) || !manualCartesianJointCheck(previous,solution,&message)) {
+            message += "; 路径检查点="+std::to_string(sample);
+            return false;
+        }
+        previous = solution;
+    }
+    const auto verify_tool=robot_->toolset(ec_);
+    if (ec_) { message=ec_.message(); return false; }
+    if (tool.end.trans!=verify_tool.end.trans || tool.end.rpy!=verify_tool.end.rpy ||
+        tool.ref.trans!=verify_tool.ref.trans || tool.ref.rpy!=verify_tool.ref.rpy) {
+        message="工具/工件坐标系发生变化，请重新确认"; return false;
+    }
+    std::array<double,6> verify;
+    if (!readJointPositions(verify) || !manualReady(message)) return false;
+    for (int i=0;i<6;++i) if (std::abs(verify[i]-joints[i])>0.0005) {
+        message="检查期间机械臂发生移动，已拒绝"; return false;
+    }
+    if (!execute) { message="目标预检通过（未发送运动指令）"; return true; }
+    robot_->moveReset(ec_);
+    if (ec_) { message="moveReset: "+ec_.message(); return false; }
+    rokae::MoveLCommand command(goal,linear_speed*1000.0,0.0);
+    command.rotSpeed=angular_speed;
+    robot_->moveAppend(command,current_cmd_id_,ec_);
+    if (ec_) { message="MoveL moveAppend: "+ec_.message(); return false; }
+    robot_->moveStart(ec_);
+    if (ec_) { message="MoveL moveStart: "+ec_.message(); robot_->moveReset(ec_); return false; }
+    nrt_executing_=true;
+    manual_pending_=manual_cartesian_pending_=true;
+    manual_pose_target_=target;
+    message="笛卡尔步进已接收，等待实际TCP到位";
+    return true;
 }
 
 bool RobotController::sendJointCommand(const std::array<double, 6>& joints)

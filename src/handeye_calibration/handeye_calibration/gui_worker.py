@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from queue import Empty, Queue
 import time
+from threading import Event, Lock
 
 import cv2
 import numpy as np
@@ -17,6 +18,8 @@ from std_srvs.srv import Trigger
 from handeye_calibration.node import HandeyeNode
 from handeye_calibration.preview import CornerPreview, LatestFrame
 from handeye_calibration.solver import rigid_transform, save_result
+from handeye_calibration.solver import quaternion_matrix
+import math
 
 
 class CalibrationWorker(QThread):
@@ -27,6 +30,7 @@ class CalibrationWorker(QThread):
     completed = pyqtSignal(str, bool, str)
     ready = pyqtSignal()
     failed = pyqtSignal(str)
+    arm_state = pyqtSignal(object)
 
     def __init__(self, config=None, session_path=None, parent=None):
         super().__init__(parent)
@@ -43,9 +47,21 @@ class CalibrationWorker(QThread):
         self.frames = LatestFrame()
         self.detector = None
         self._last_health = 0.0
+        self._stop_arm = Event()
+        self._motion_lock = Lock()
+        self._motion_epoch = 0
+        self._last_arm_state = 0.0
 
     def submit(self, operation, value=None):
         """Called on the UI thread; only touch the thread-safe queue here."""
+        if operation == 'arm_stop':
+            with self._motion_lock:
+                self._motion_epoch += 1
+                self._stop_arm.set()
+            return
+        if operation in ('arm_enable', 'arm_jog', 'arm_cartesian'):
+            with self._motion_lock:
+                value = (self._motion_epoch, value)
         self.commands.put((operation, value))
 
     def run(self):
@@ -83,6 +99,9 @@ class CalibrationWorker(QThread):
                         self.emit_snapshot()
                 else:
                     self.msleep(20)
+                if self._stop_arm.is_set() and self.node is not None:
+                    self._stop_arm.clear()
+                    self.node.arm.stop()
                 try:
                     operation, value = self.commands.get_nowait()
                 except Empty:
@@ -91,6 +110,24 @@ class CalibrationWorker(QThread):
                     self.execute(operation, value)
                 if self.node is not None:
                     self.update_preview()
+                    if time.monotonic() - self._last_arm_state >= 0.1:
+                        arm_state = self.node.arm.snapshot()
+                        if arm_state['fresh'] and self.node.buffer.can_transform(
+                                self.node.cfg['base_frame'], self.node.cfg['tool_frame'], Time()):
+                            pose = self.node.buffer.lookup_transform(
+                                self.node.cfg['base_frame'], self.node.cfg['tool_frame'], Time()).transform
+                            q = pose.rotation
+                            r = quaternion_matrix([q.x, q.y, q.z, q.w])
+                            roll, pitch, yaw = math.atan2(r[2, 1], r[2, 2]), math.atan2(
+                                -r[2, 0], math.hypot(r[2, 1], r[2, 2])), math.atan2(r[1, 0], r[0, 0])
+                            arm_state['pose_text'] = (
+                                f'{self.node.cfg["base_frame"]} → {self.node.cfg["tool_frame"]}\n'
+                                f'XYZ: {pose.translation.x*1000:.1f}, {pose.translation.y*1000:.1f}, '
+                                f'{pose.translation.z*1000:.1f} mm\n'
+                                f'RPY: {math.degrees(roll):.1f}, {math.degrees(pitch):.1f}, '
+                                f'{math.degrees(yaw):.1f} °')
+                        self.arm_state.emit(arm_state)
+                        self._last_arm_state = time.monotonic()
                 elif time.monotonic() - last_offline_health > 0.2:
                     self.health.emit({'offline': True})
                     last_offline_health = time.monotonic()
@@ -116,6 +153,21 @@ class CalibrationWorker(QThread):
 
     def execute(self, operation, value):
         try:
+            if operation in ('arm_enable', 'arm_jog', 'arm_cartesian'):
+                epoch, value = value
+                if epoch != self._motion_epoch:
+                    raise ValueError('该控制操作已被停止请求取消')
+                if self.node is None:
+                    raise ValueError('历史会话不能控制机械臂')
+                if operation == 'arm_enable':
+                    self.node.arm.set_enabled(bool(value))
+                elif operation == 'arm_jog':
+                    self.node.arm.jog(**value)
+                else:
+                    self.node.arm.jog_cartesian(**value)
+                self.arm_state.emit(self.node.arm.snapshot())
+                self.completed.emit(operation, True, self.node.arm.phase)
+                return
             if operation in ('capture', 'capture_validation'):
                 if self.node is None:
                     raise ValueError('历史会话模式不采集实时数据，请新建实时会话')
@@ -178,7 +230,7 @@ class CalibrationWorker(QThread):
         stamp = Time.from_msg(image.header.stamp)
         age = (self.node.get_clock().now() - stamp).nanoseconds / 1e9
         fresh = stamp.nanoseconds > 0 and 0 <= age <= self.node.cfg['max_image_age_s']
-        paired = self.node.latest
+        paired = self.node.sample_pair()
         pair_fresh = False
         if paired is not None:
             pair_stamp = Time.from_msg(paired[0].header.stamp)
@@ -229,7 +281,10 @@ class CalibrationWorker(QThread):
             self.health.emit({
                 **status,
                 'image': fresh, 'tf': bool(tf_ready), 'intrinsics': bool(intrinsics),
-                'capture_ready': bool(fresh and intrinsics and pair_fresh and tf_ready),
+                'capture_ready': bool(fresh and intrinsics and pair_fresh and tf_ready
+                                      and self.node.arm.stationary()
+                                      and pair_stamp.nanoseconds >=
+                                      (self.node.arm.feedback.settled_stamp_ns or 0)),
                 'board': bool(self._board_found and fresh), 'age': age,
                 'detection_fps': self.detector.fps,
                 'message': warning or self.detector.error or stream_message,

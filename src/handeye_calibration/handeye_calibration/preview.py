@@ -6,6 +6,7 @@ from threading import Lock
 import time
 
 import cv2
+from handeye_calibration.chessboard import origin_contrast
 
 
 class LatestFrame:
@@ -34,6 +35,17 @@ def detect_corners(image, pattern):
     found, corners = cv2.findChessboardCorners(
         gray, pattern, cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE
         | cv2.CALIB_CB_FAST_CHECK)
+    if not found:
+        search = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        found, corners = cv2.findChessboardCorners(search, pattern,
+            cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE)
+        if found:
+            corners = corners/2.0
+    if found and sum(pattern) % 2 == 1:
+        if origin_contrast(gray, corners, pattern) < 0:
+            corners = corners[::-1].copy()
+        if origin_contrast(gray, corners, pattern) < 20:
+            return None
     return corners / scale if found else None
 
 
