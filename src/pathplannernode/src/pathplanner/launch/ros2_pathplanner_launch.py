@@ -2,6 +2,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 
@@ -9,9 +10,7 @@ from launch.substitutions import LaunchConfiguration
 def generate_launch_description():
     """
     ROS2路径规划节点启动文件
-    支持两种触发模式:
-    1. topic模式: 通过发布点击点话题触发分割
-    2. auto模式: 自动使用图像中心作为分割点
+    默认通过点击点或一组 SAM2 提示触发，也可启用交互窗口。
     """
     
     # 获取参数文件路径（从包的 share 目录）
@@ -36,8 +35,13 @@ def generate_launch_description():
     
     shrink_factor_arg = DeclareLaunchArgument(
         'shrink_factor',
-        default_value='12',
-        description='掩码收缩因子（像素）'
+        default_value='-1',
+        description='-1 使用毫米安全边界，大于等于 0 使用固定像素半径'
+    )
+    mask_margin_arg = DeclareLaunchArgument('mask_safety_margin_mm', default_value='10.0')
+    model_path_arg = DeclareLaunchArgument('model_path', default_value='')
+    interactive_mode_arg = DeclareLaunchArgument(
+        'interactive_mode', default_value='false', choices=['false', 'true']
     )
     
     interpolation_points_arg = DeclareLaunchArgument(
@@ -78,7 +82,7 @@ def generate_launch_description():
     
     click_point_topic_arg = DeclareLaunchArgument(
         'click_point_topic',
-        default_value='input/click_point',
+        default_value='/click_point',
         description='点击点话题名称'
     )
     
@@ -94,6 +98,12 @@ def generate_launch_description():
                 # 这些参数会覆盖YAML文件中的值
                 'color_topic': '/color/image_raw',
                 'depth_topic': '/depth/image_raw',
+                'click_point_topic': LaunchConfiguration('click_point_topic'),
+                'model_path': ParameterValue(LaunchConfiguration('model_path'), value_type=str),
+                'interactive_mode': ParameterValue(LaunchConfiguration('interactive_mode'), value_type=bool),
+                'mask_safety_margin_mm': ParameterValue(
+                    LaunchConfiguration('mask_safety_margin_mm'), value_type=float),
+                'shrink_factor': ParameterValue(LaunchConfiguration('shrink_factor'), value_type=int),
                 'output_3d_path_topic': '/path_planner/path_3d',
                 'output_cartesian_path_topic': '/path_planner/cartesian_path',
             }
@@ -110,6 +120,9 @@ def generate_launch_description():
         scan_mode_arg,
         spacing_arg,
         shrink_factor_arg,
+        mask_margin_arg,
+        model_path_arg,
+        interactive_mode_arg,
         interpolation_points_arg,
         attention_method_arg,
         k_neighbors_arg,

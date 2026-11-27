@@ -4,23 +4,25 @@ ROS2 路径规划节点 - 完整版
 支持交互模式（cv2弹窗）和话题触发模式
 发布 3D 路径点 (PointCloud2)
 """
+import json
+
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import PointCloud2, Image, CameraInfo
 from sensor_msgs_py import point_cloud2 as pc2
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from geometry_msgs.msg import PointStamped, PoseArray, Pose, Point,TransformStamped, PoseStamped
 from tf2_geometry_msgs import do_transform_pose_stamped
 from cv_bridge import CvBridge
 import numpy as np
-import cv2
 import threading
 import time
 
 # 导入路径规划模块
 from pathplanner.attention_path_ros2 import InteractiveSegmentationROS2
-from pathplanner.utils import preprocess_depth
+from pathplanner.sam_segmentation import validate_prompts
 from tf2_ros import Buffer, TransformListener
 
 class PathPlannerROS2Node(Node):
@@ -45,16 +47,23 @@ class PathPlannerROS2Node(Node):
                 ('color_topic', 'color/image_raw'),
                 ('depth_topic', 'depth/image_raw'),
                 ('click_point_topic', '/click_point'),
+                ('prompt_topic', '/path_planner/prompts'),
                 ('output_3d_path_topic', '/path_planner/path_3d'),
                 ('output_cartesian_path_topic', '/path_planner/cartesian_path'),
                 ('scan_mode', 'Long'),
                 ('spacing', 10),
-                ('shrink_factor', 12),
+                ('shrink_factor', -1),
+                ('mask_safety_margin_mm', 10.0),
+                ('mask_min_area_ratio', 0.0005),
+                ('mask_max_area_ratio', 0.95),
+                ('mask_min_depth_valid_ratio', 0.5),
                 ('fx', 578.62),
                 ('fy', 578.62),
                 ('cx', 321.15),
                 ('cy', 242.26),
                 ('model_path', ''),
+                ('sam_device', 'auto'),
+                ('sam_confidence', 0.25),
                 ('enable_visualization', False),
                 ('interactive_mode', False),  # 是否启用交互模式
             ]
@@ -64,6 +73,7 @@ class PathPlannerROS2Node(Node):
         self.color_topic = self.get_parameter('color_topic').value
         self.depth_topic = self.get_parameter('depth_topic').value
         self.click_point_topic = self.get_parameter('click_point_topic').value
+        self.prompt_topic = self.get_parameter('prompt_topic').value
         self.output_3d_path_topic = self.get_parameter('output_3d_path_topic').value
         self.output_cartesian_path_topic = self.get_parameter('output_cartesian_path_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
@@ -86,6 +96,10 @@ class PathPlannerROS2Node(Node):
             PointStamped, self.click_point_topic, self.click_callback, qos
         )
         
+        self.prompt_sub = self.create_subscription(
+            String, self.prompt_topic, self.prompt_callback, qos
+        )
+
         # 发布话题
         self.path_3d_pub = self.create_publisher(PointCloud2, self.output_3d_path_topic, 10)
         self.cartesian_path_pub = self.create_publisher(PoseArray, self.output_cartesian_path_topic, 10)
@@ -110,14 +124,11 @@ class PathPlannerROS2Node(Node):
         self.get_logger().info(f'订阅彩色图: {self.color_topic}')
         self.get_logger().info(f'订阅深度图: {self.depth_topic}')
         self.get_logger().info(f'订阅点击点: {self.click_point_topic}')
+        self.get_logger().info(f'订阅 SAM2 提示: {self.prompt_topic}')
         self.get_logger().info(f'交互模式: {self.interactive_mode}')
         
-        # 如果启用交互模式，启动交互线程
         if self.interactive_mode:
-            self.interactive_thread = threading.Thread(target=self.interactive_loop)
-            self.interactive_thread.daemon = True
-            self.interactive_thread.start()
-            self.get_logger().info('交互模式已启动，等待图像...')
+            self.get_logger().info('交互模式已启用，等待彩色图和深度图')
     def color_callback(self, msg):
         """彩色图像回调"""
         try:
@@ -129,181 +140,121 @@ class PathPlannerROS2Node(Node):
     def depth_callback(self, msg):
         """深度图像回调"""
         try:
-            self.latest_depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            depth = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            if msg.encoding == '32FC1':
+                depth = depth * 1000.0  # REP 118: float depth is in meters
+            self.latest_depth = depth
             self.get_logger().debug(f'收到深度图像: {self.latest_depth.shape}')
         except Exception as e:
             self.get_logger().error(f'处理深度图像失败: {e}')
     
     def click_callback(self, msg):
-        """点击点回调 - 接收像素坐标，直接触发处理"""
+        """Preserve the single-foreground-point topic as an immediate request."""
+        self.start_prompt_request(points=[(msg.point.x, msg.point.y)])
+
+    def prompt_callback(self, msg):
+        """Receive an atomic set of prompts for one object in the current RGB image."""
         try:
-            # PointStamped 中的点是归一化坐标还是像素坐标？
-            # 根据需求，我们假设是像素坐标
-            x = int(msg.point.x)
-            y = int(msg.point.y)
-            
-            self.get_logger().info(f'收到点击点: ({x}, {y})')
-            
-            # 检查图像数据是否就绪
-            if self.latest_color is None or self.latest_depth is None:
-                self.get_logger().warn('图像数据尚未就绪，请等待...')
+            prompts = json.loads(msg.data)
+            if not isinstance(prompts, dict) or prompts.keys() - {'points', 'labels', 'bbox'}:
+                raise ValueError('提示消息必须是包含 points、labels 或 bbox 的 JSON 对象')
+            self.start_prompt_request(**prompts)
+        except (ValueError, TypeError) as exc:
+            self.get_logger().warn(f'无效的 SAM2 提示: {exc}')
+
+    def start_prompt_request(self, points=None, labels=None, bbox=None):
+        color, depth = self.latest_color, self.latest_depth
+        if color is None or depth is None:
+            self.get_logger().warn('图像数据尚未就绪，请等待...')
+            return
+        try:
+            points, labels, bbox = validate_prompts(color.shape, points, labels, bbox)
+        except (ValueError, TypeError, OverflowError) as exc:
+            self.get_logger().warn(f'无效的 SAM2 提示: {exc}')
+            return
+        with self.lock:
+            if self.processing:
+                self.get_logger().warn('正在处理中，请稍后再试...')
                 return
-            
-            # 检查是否正在处理
-            with self.lock:
-                if self.processing:
-                    self.get_logger().warn('正在处理中，请稍后再试...')
-                    return
-                self.processing = True
-                click_point = [x, y]
-            
-            # 在单独线程中处理，避免阻塞 ROS2 主循环
-            thread = threading.Thread(
-                target=self.process_pipeline,
-                args=(click_point,)
-            )
+            self.processing = True
+        thread = threading.Thread(
+            target=self.process_pipeline,
+            args=(color, depth),
+            kwargs={'points': points, 'labels': labels, 'bbox': bbox},
+        )
+        try:
             thread.start()
-            
-        except Exception as e:
-            self.get_logger().error(f'处理点击点失败: {e}')
-    
-    def interactive_loop(self):
-        """交互模式循环 - 在单独线程中运行"""
-        while rclpy.ok():
-            # 等待图像数据就绪
-            if self.latest_color is None or self.latest_depth is None:
-                time.sleep(0.1)
-                continue
-            
-            self.get_logger().info('图像已就绪，准备交互...')
-            
-            # 复制图像数据
+        except RuntimeError as exc:
             with self.lock:
-                if self.processing:
-                    time.sleep(0.1)
-                    continue
-                self.processing = True
-                color = self.latest_color.copy()
-                depth = self.latest_depth.copy()
-            
-            # 显示图像并等待点击
-            try:
-                cv2.imshow('Click to Segment (Press q to quit)', color)
-                self.get_logger().info('请在图像上点击选择分割区域...')
-                
-                click_point = [None]
-                
-                def mouse_callback(event, x, y, flags, param):
-                    if event == cv2.EVENT_LBUTTONDOWN:
-                        click_point[0] = [x, y]
-                        self.get_logger().info(f'交互点击: ({x}, {y})')
-                
-                cv2.setMouseCallback('Click to Segment (Press q to quit)', mouse_callback)
-                
-                # 等待点击或按键
-                while click_point[0] is None:
-                    key = cv2.waitKey(100) & 0xFF
-                    if key == ord('q'):
-                        break
-                
-                cv2.destroyWindow('Click to Segment (Press q to quit)')
-                
-                if click_point[0] is not None:
-                    # 执行路径规划
-                    self.process_pipeline(click_point[0], color, depth)
-                else:
-                    with self.lock:
-                        self.processing = False
-                    
-            except Exception as e:
-                self.get_logger().error(f'交互模式错误: {e}')
-                with self.lock:
-                    self.processing = False
-    
-    def process_pipeline(self, click_point=None, color=None, depth=None):
-        """
-        执行路径规划流程
-        
-        Args:
-            click_point: 点击点 [x, y]，None 表示交互模式
-            color: 彩色图像（可选，默认使用 latest_color）
-            depth: 深度图像（可选，默认使用 latest_depth）
-        """
-        try:
-            # 获取图像数据
-            if color is None:
-                color = self.latest_color
-            if depth is None:
-                depth = self.latest_depth
-            
-            if color is None or depth is None:
-                self.get_logger().error('图像数据缺失')
+                self.processing = False
+            self.get_logger().error(f'无法启动规划线程: {exc}')
+
+    def interactive_loop(self):
+        """Open a live preview once both image streams have arrived."""
+        while rclpy.ok():
+            with self.lock:
+                color, depth = self.latest_color, self.latest_depth
+                ready = color is not None and depth is not None and not self.processing
+                if ready:
+                    self.processing = True
+            if ready and self.process_pipeline(color, depth, interactive=True) is False:
                 return
-            
-            self.get_logger().info('开始路径规划...')
-            
-            # 获取参数
-            fx = self.get_parameter('fx').value
-            fy = self.get_parameter('fy').value
-            cx = self.get_parameter('cx').value
-            cy = self.get_parameter('cy').value
-            scan_mode = self.get_parameter('scan_mode').value
-            spacing = self.get_parameter('spacing').value
-            shrink_factor = self.get_parameter('shrink_factor').value
-            model_path = self.get_parameter('model_path').value
-            
-            # 初始化规划器（如果未初始化）
+            time.sleep(0.1)
+
+    def process_pipeline(self, color, depth, *, points=None, labels=None, bbox=None,
+                         interactive=False):
+        try:
             if self.planner is None:
-                kwargs = {
-                    'depth_array': depth,
-                    'fx': fx, 'fy': fy, 'cx': cx, 'cy': cy,
-                    # Keep the legacy image-coordinate convention paired with
-                    # the September camera transform used by this setup.
-                    'image_horizontally_flipped': False,
-                }
-                if model_path:
-                    kwargs['model_path'] = model_path
-                
-                self.planner = InteractiveSegmentationROS2(**kwargs)
-                self.get_logger().info('路径规划器初始化完成（按原始翻转图像坐标投影）')
-            else:
-                # 更新深度图
-                self.planner.set_depth(depth)
-            
-            # 设置参数
-            self.planner.shrink_factor = shrink_factor
-            self.planner.path_generator.scan_mode = scan_mode
-            self.planner.path_generator.spacing = spacing
-            
-            # 执行路径规划
-            scan_points, local_frames, scan_points_3d = self.planner.process_pipeline(
-                color_image=color,
-                click_point=click_point,
-                auto_center=(click_point is None and not self.interactive_mode),
-                enable_visualization=self.enable_visualization
+                self.planner = InteractiveSegmentationROS2(
+                    fx=self.get_parameter('fx').value, fy=self.get_parameter('fy').value,
+                    cx=self.get_parameter('cx').value, cy=self.get_parameter('cy').value,
+                    model_path=self.get_parameter('model_path').value,
+                    sam_device=self.get_parameter('sam_device').value,
+                    sam_confidence=self.get_parameter('sam_confidence').value,
+                    # Keep the projection convention paired with the hand-eye TF.
+                    image_horizontally_flipped=False,
+                )
+            self.planner.set_depth(depth)
+            self.planner.shrink_factor = self.get_parameter('shrink_factor').value
+            self.planner.safety_margin_mm = self.get_parameter('mask_safety_margin_mm').value
+            self.planner.min_mask_area_ratio = self.get_parameter('mask_min_area_ratio').value
+            self.planner.max_mask_area_ratio = self.get_parameter('mask_max_area_ratio').value
+            self.planner.min_depth_valid_ratio = self.get_parameter('mask_min_depth_valid_ratio').value
+            self.planner.path_generator.scan_mode = self.get_parameter('scan_mode').value
+            self.planner.path_generator.spacing = self.get_parameter('spacing').value
+
+            _, local_frames, _ = self.planner.process_pipeline(
+                color_image=color, points=points, labels=labels, bbox=bbox,
+                interactive=interactive, enable_visualization=self.enable_visualization,
+                keep_running=rclpy.ok,
+                latest_frame=self.latest_rgbd if interactive else None,
             )
-            # 获取6维格式的路径点 [x, y, z, rx, ry, rz]
-            scan_points_6d = self.planner.local_frames_to_scan_points()
-            self.get_logger().info(f'路径: {scan_points_6d[0]} ')
-            
-            if scan_points_3d is not None and len(scan_points_3d) > 0:
-                # 立即发布路径
-                self.publish_3d_path(scan_points_6d)  # 直接传入6维格式数据
-                self.publish_cartesian_path(scan_points_6d)  # 发布笛卡尔路径
-                
-                self.get_logger().info(f'路径规划完成: {len(scan_points_3d)} 个3D点')
-                self.get_logger().info(f'路径规划完成: {scan_points_3d[0]} ')
-            else:
-                self.get_logger().warn('路径规划失败，未生成路径点')
-                
-        except Exception as e:
-            self.get_logger().error(f'路径规划错误: {e}')
-            import traceback
-            traceback.print_exc()
+            if self.planner.interactive_cancelled:
+                return False
+            if not local_frames:
+                self.get_logger().warn('路径规划未生成有效位姿')
+                return
+
+            points_6d = self.planner.local_frames_to_scan_points()
+            if not points_6d or not np.isfinite(points_6d).all():
+                self.get_logger().warn('路径位姿为空或包含非有限数值')
+                return
+            if not rclpy.ok():
+                return
+            self.publish_3d_path(points_6d)
+            self.publish_cartesian_path(points_6d)
+            self.get_logger().info(f'路径规划完成: {len(points_6d)} 个 3D 位姿')
+        except ValueError as exc:
+            self.get_logger().warn(f'路径规划未完成: {exc}')
+        except Exception as exc:
+            self.get_logger().error(f'路径规划错误: {exc}')
         finally:
             with self.lock:
                 self.processing = False
-    
+
+    def latest_rgbd(self):
+        return self.latest_color, self.latest_depth
+
     def publish_3d_path(self, points_6d):
         """发布 3D 路径点 (PointCloud2)
         
@@ -629,17 +580,32 @@ class PathPlannerROS2Node(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    
     node = PathPlannerROS2Node()
-    
+    ros_thread = None
+
+    def spin():
+        try:
+            rclpy.spin(node)
+        except ExternalShutdownException:
+            pass
+
     try:
-        rclpy.spin(node)
+        if node.interactive_mode:
+            # HighGUI and its Qt timers must be created and closed on the main thread.
+            ros_thread = threading.Thread(target=spin)
+            ros_thread.start()
+            node.interactive_loop()
+            while ros_thread.is_alive() and rclpy.ok():
+                ros_thread.join(timeout=0.1)
+        else:
+            spin()
     except KeyboardInterrupt:
         pass
     finally:
+        rclpy.try_shutdown()
+        if ros_thread is not None:
+            ros_thread.join()
         node.destroy_node()
-        rclpy.shutdown()
-        cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':

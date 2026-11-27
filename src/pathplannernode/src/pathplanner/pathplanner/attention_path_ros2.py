@@ -18,8 +18,6 @@ import sys
 import cv2
 import numpy as np
 import threading
-from ultralytics import SAM
-import torch
 
 # 导入自定义模块（使用相对导入）
 from .attention_computation import (
@@ -36,11 +34,11 @@ from .path_generation import PathGenerator
 from .path_optimization import PathOptimizer
 from .local_coordinate import LocalCoordinateCalculator
 from .visualization import PathVisualizer
-from .utils import preprocess_depth, apply_mask_shrink
+from .sam_segmentation import SamSegmenter, select_interactive_mask
+from .utils import preprocess_depth
 from . import AttentionPathOptimizer
 
 # 默认参数
-default_shrink_factor = 12  # 掩码收缩因子（像素数）
 default_InterPoins = 5  # 两两 插值点数
 default_scan = 'Long'  # Long Short 长为扫查
 default_spacing = 10  # 步进间隔 10
@@ -117,50 +115,20 @@ class InteractiveSegmentationROS2:
     
     def __init__(self, depth_path=None, depth_array=None, fx=578.62, 
                  fy=578.62, cx=321.15, cy=242.26,
-                 model_path=None, image_horizontally_flipped=False):
-        """
-        初始化交互式分割系统 - ROS2 适配版本
-        
-        Args:
-            depth_path: 深度图文件路径（可选，与 depth_array 二选一）
-            depth_array: 深度图 numpy 数组（可选，与 depth_path 二选一）
-            fx, fy, cx, cy: 相机内参
-            model_path: SAM2 模型路径
-            image_horizontally_flipped: 输入图像是否经过水平翻转；仅影响像素到光线的投影
-        """
-        # 初始化模型
-        self.dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../')
-        if model_path is None:
-            model_path = os.path.join(self.dir, 'sam2model', 'sam2.1_l.pt')
-        
-        # 检查模型文件是否存在
-        if not os.path.exists(model_path):
-            # 尝试其他可能的路径
-            alt_paths = [
-                os.path.join(self.dir, 'Sam2Model', 'sam2.1_l.pt'),
-                '/home/zyj/Code/ROS2/AGV_new/AGV_ROS2_Control_Manager/src/pathplannernode/src/pathplanner/sam2model/sam2.1_l.pt',
-                './sam2model/sam2.1_l.pt',
-            ]
-            for alt_path in alt_paths:
-                if os.path.exists(alt_path):
-                    model_path = alt_path
-                    print(f"找到模型文件: {model_path}")
-                    break
-            else:
-                raise FileNotFoundError(f"❌ 找不到SAM2模型文件: {model_path}\n"
-                                        f"请确保 sam2.1_l.pt 存在于以下位置之一:\n"
-                                        f"  - {os.path.join(self.dir, 'sam2model', 'sam2.1_l.pt')}\n"
-                                        f"  - {os.path.join(self.dir, 'Sam2Model', 'sam2.1_l.pt')}")
-        
-        print(f"正在加载SAM2模型: {model_path}")
-        self.model = SAM(model_path)
-        
-        # 状态变量
+                 model_path=None, image_horizontally_flipped=False, *,
+                 sam_device='auto', sam_confidence=0.25):
+        self.segmenter = SamSegmenter(model_path, device=sam_device, confidence=sam_confidence)
         self.click_point = None
         self.current_mask = None
+        self.mask_quality_report = None
         self.original_image = None
-        self.shrink_factor = default_shrink_factor
-        
+        self.interactive_cancelled = False
+        self.shrink_factor = -1
+        self.safety_margin_mm = 10.0
+        self.min_mask_area_ratio = 0.0005
+        self.max_mask_area_ratio = 0.95
+        self.min_depth_valid_ratio = 0.5
+
         # 相机内参
         self.fx = fx
         self.fy = fy
@@ -187,28 +155,17 @@ class InteractiveSegmentationROS2:
         self.use_path_smoothing = False
         self.attention_map = None
         
-        # 加载深度图（支持文件路径或 numpy 数组）
+        self.depth_map = None
+        self.raw_depth_mm = None
+        self.depth_valid_mask = None
         if depth_array is not None:
-            print("---1使用传入的深度图数组---")
-            self.depth_map = preprocess_depth(depth_array)
+            self.set_depth(depth_array)
         elif depth_path is not None:
-            print(f"---1正在加载深度图：{depth_path}---")
-            self.depth_map = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED)
-            self.depth_map = preprocess_depth(self.depth_map)
-        else:
-            self.depth_map = None
-            print("---1深度图未初始化，将在处理时设置---")
-        
-        if self.depth_map is not None:
-            if len(self.depth_map.shape) == 3:
-                print("⚠️ 深度图是多通道，正在提取第 1 通道...")
-                self.depth_map = self.depth_map[:, :, 0]
-            
-            print(f"---✅ 深度图加载成功：{self.depth_map.shape}, dtype={self.depth_map.dtype}, "
-                  f"min={self.depth_map.min()}, max={self.depth_map.max()}---")
-        
-        print(f"---2🔧 掩码收缩设置：{self.shrink_factor} 像素---")
-        
+            depth = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED)
+            if depth is None:
+                raise FileNotFoundError(f"无法加载深度图：{depth_path}")
+            self.set_depth(depth)
+
         # 初始化各模块处理器
         self.pc_processor = PointCloudProcessor(self.fx, self.fy, self.cx, self.cy)
         self.path_generator = PathGenerator(scan_mode=default_scan, spacing=default_spacing)
@@ -218,112 +175,99 @@ class InteractiveSegmentationROS2:
         self.attention_optimizer = None
     
     def set_depth(self, depth_array):
-        """动态设置深度图（用于 ROS2 实时数据）"""
-        self.depth_map = preprocess_depth(depth_array)
-        if len(self.depth_map.shape) == 3:
-            self.depth_map = self.depth_map[:, :, 0]
-        print(f"---✅ 深度图已更新：{self.depth_map.shape}---")
-    
-    def mouse_callback(self, event, x, y, flags, param):
-        """鼠标回调函数"""
-        if event == cv2.EVENT_LBUTTONDOWN:
-            self.click_point = [x, y]
-            print(f"点击坐标：({x}, {y})")
-            self.perform_segmentation(enable_visualization=True)
-    
-    def perform_segmentation(self, enable_visualization=True):
-        """执行分割"""
-        if self.click_point and self.original_image is not None:
-            print("正在分割...")
-            try:
-                results = self.model(
-                    self.original_image,
-                    points=[self.click_point],
-                    labels=[1],
-                    device="cpu" if not torch.cuda.is_available() else "cuda",
-                    retina_masks=True,
-                    conf=0.3,
-                    verbose=False
-                )
+        """Store raw depth in millimeters before filling invalid pixels for planning."""
+        depth = np.asarray(depth_array, dtype=np.float32)
+        if depth.ndim == 3:
+            depth = depth[:, :, 0]
+        if depth.ndim != 2:
+            raise ValueError('深度图必须是二维数组')
+        self.depth_valid_mask = np.isfinite(depth) & (depth > 0)
+        self.raw_depth_mm = np.where(self.depth_valid_mask, depth, 0)
+        self.depth_map = None
 
-                if len(results) > 0:
-                    result = results[0]
-                    if hasattr(result, 'masks') and result.masks is not None:
-                        masks = result.masks.data.cpu().numpy()
-                        if len(masks) > 0:
-                            self.current_mask = masks[0]
-                            print("分割完成，正在显示结果...", len(results))
-                            self.visualize_result(self.current_mask, enable_visualization)
-                    else:
-                        print("未检测到掩码")
-                else:
-                    print("未检测到分割结果")
-            except Exception as e:
-                print(f"分割过程中出现错误：{e}")
-                import traceback
-                traceback.print_exc()
-    
-    def process_pipeline(self, color_image=None, color_path=None, click_point=None, 
-                         auto_center=False, enable_visualization=True):
-        """
-        完整处理流程 - ROS2 适配版本
-        
-        Args:
-            color_image: 彩色图像 numpy 数组（可选，与 color_path 二选一）
-            color_path: 彩色图像文件路径（可选，与 color_image 二选一）
-            click_point: 指定点击点坐标 [x, y]，为None时使用交互模式或自动中心
-            auto_center: 是否自动使用图像中心作为点击点
-            enable_visualization: 是否启用可视化（cv2.imshow）
-            
-        Returns:
-            scan_points: 2D 路径点
-            local_frames: 局部坐标系
-            scan_points_3d: 3D 路径点
-        """
-        # 1.加载彩色图（支持 numpy 数组或文件路径）
+    def perform_segmentation(self, points, labels=None, bbox=None):
+        """Use the current RGB-D snapshot and clear the previous result first."""
+        self.current_mask = None
+        self.mask_quality_report = None
+        self.click_point = None
+        if self.raw_depth_mm is None or self.raw_depth_mm.shape != self.original_image.shape[:2]:
+            raise ValueError('彩色图和已配准的深度图必须具有相同尺寸')
+        if not self.depth_valid_mask.any():
+            raise ValueError('深度图中没有有效深度')
+        margin = self.safety_margin_mm if self.shrink_factor < 0 else 0.0
+        mask, report = self.segmenter.segment(
+            self.original_image, points, labels, bbox,
+            shrink_px=max(0, self.shrink_factor), safety_margin_mm=margin,
+            depth_map=self.raw_depth_mm, fx=self.fx, fy=self.fy,
+            depth_valid_mask=self.depth_valid_mask,
+            min_area_ratio=self.min_mask_area_ratio, max_area_ratio=self.max_mask_area_ratio,
+            min_depth_valid_ratio=self.min_depth_valid_ratio,
+        )
+        self.current_mask = mask
+        self.mask_quality_report = report
+        if points is not None:
+            positive = next((p for i, p in enumerate(points)
+                             if labels is None or int(labels[i]) == 1), None)
+            if positive is not None:
+                self.click_point = [int(v) for v in positive]
+        print(f"分割通过质检: {report['area']} px，有效深度 {report['depth_valid_ratio']:.1%}")
+        return mask
+
+    def process_pipeline(self, color_image=None, color_path=None, click_point=None,
+                         auto_center=False, enable_visualization=True, *,
+                         points=None, labels=None, bbox=None, interactive=False,
+                         keep_running=lambda: True, latest_frame=None):
+        """Plan from one RGB-D snapshot, with explicit prompts or an interactive preview."""
+        self.current_mask = None
+        self.mask_quality_report = None
+        self.click_point = None
+        self.interactive_cancelled = False
+        self.scan_points = self.scan_points_3d = self.local_frames = None
+
         if color_image is not None:
-            self.original_image = color_image.copy()
-            print("---使用传入的彩色图像数组---")
+            self.original_image = color_image
         elif color_path is not None:
             self.original_image = cv2.imread(color_path)
             if self.original_image is None:
                 raise FileNotFoundError(f"无法加载彩色图：{color_path}")
-            print(f"---从文件加载彩色图：{color_path}---")
         else:
             raise ValueError("必须提供 color_image 或 color_path 之一")
-        
-        # 检查深度图是否已设置
-        if self.depth_map is None:
-            raise ValueError("深度图未设置，请先调用 set_depth() 或在初始化时提供")
-        
-        # 判断使用哪种模式
+
+        height, width = self.original_image.shape[:2]
+
         if click_point is not None:
-            # 模式1: 指定点击点（ROS2模式）
-            self.click_point = click_point
-            print(f"使用指定点击点: ({click_point[0]}, {click_point[1]})")
-            self.perform_segmentation(enable_visualization)
-        elif auto_center:
-            # 模式2: 自动使用图像中心
-            h, w = self.original_image.shape[:2]
-            self.click_point = [w // 2, h // 2]
-            print(f"自动使用图像中心作为点击点: ({self.click_point[0]}, {self.click_point[1]})")
-            self.perform_segmentation(enable_visualization)
-        else:
-            # 模式3: 交互模式（弹窗等待点击）
-            if enable_visualization:
-                cv2.imshow('Click to Segment', self.original_image)
-                cv2.setMouseCallback('Click to Segment', self.mouse_callback)
-                print("请在图像上点击选择分割区域...")
-                cv2.waitKey(0)
-                cv2.destroyWindow('Click to Segment')
-            else:
-                print("❌ 未指定点击点且未启用可视化，无法继续")
+            points = [click_point]
+        elif auto_center and points is None and bbox is None:
+            points = [(width // 2, height // 2)]
+
+        if points is not None or labels is not None or bbox is not None:
+            self.perform_segmentation(points, labels, bbox)
+        elif interactive or enable_visualization:
+            initial_frame = (self.original_image, self.raw_depth_mm)
+            prepared_frame = initial_frame
+
+            def segment(frame, points, labels, bbox):
+                nonlocal prepared_frame
+                if frame is not prepared_frame:
+                    self.set_depth(frame[1])
+                    self.original_image = frame[0]
+                    prepared_frame = frame
+                return self.perform_segmentation(points, labels, bbox)
+
+            mask = select_interactive_mask(
+                initial_frame, segment, keep_running, latest_frame=latest_frame
+            )
+            if mask is None:
+                self.interactive_cancelled = True
+                self.current_mask = self.mask_quality_report = None
                 return None, None, None
-        
-        if self.current_mask is None:
-            print("❌ 未进行分割，无法继续")
+        else:
+            raise ValueError('未提供分割提示')
+
+        if not keep_running():
             return None, None, None
-        
+        self.depth_map = preprocess_depth(self.raw_depth_mm)
+        self.visualize_result(self.current_mask, enable_visualization)
         roi_img = extract_masked_roi(self.original_image, self.current_mask, background_color=(0, 0, 0))
         if enable_visualization:
             cv2.imshow("roi", roi_img)
@@ -343,8 +287,7 @@ class InteractiveSegmentationROS2:
         print(f"   original_image shape: {self.original_image.shape}")
         print(f"   depth_map shape: {self.depth_map.shape}")
         print(f"   current_mask shape: {self.current_mask.shape}")
-        mask_resized = cv2.resize(self.current_mask.astype(np.float32),
-                                  (self.original_image.shape[1], self.original_image.shape[0]))
+        mask_resized = self.current_mask
         self.pointcloud, self.pointcloud_colors = self.pc_processor.mask_depth_to_color_pointcloud(
             mask_resized, self.depth_map, self.original_image,
             image_horizontally_flipped=self.image_horizontally_flipped
@@ -374,7 +317,7 @@ class InteractiveSegmentationROS2:
         print(f"---5正在可视化路径点---")
         self.visualizer.visualize_contour_path(
                 self.original_image, contour, self.scan_points,
-                save=True
+                save=True, show=enable_visualization
             )
         print(f"---✅ 路径点可视化完成---")
 
@@ -398,19 +341,17 @@ class InteractiveSegmentationROS2:
         # 8. 计算局部坐标系
         print(f"---8正在计算局部坐标系---")
         self.compute_local_frames()
+        if not self.local_frames:
+            return None, None, None
         print(f"---✅ 局部坐标系计算完成，局部坐标系数量: {len(self.local_frames)}---")
-        
-        # 9. 可视化点云
-        self.visualizer.visualize_color_pointcloud(
-                self.pointcloud, 
-                colors=self.pointcloud_colors,
-                normals=self.normals,
-                scan_points_3d=self.scan_points_3d,
-                scan_normals=self.scan_normals,
-                local_frames=self.local_frames
+
+        if enable_visualization:
+            self.visualizer.visualize_color_pointcloud(
+                self.pointcloud, colors=self.pointcloud_colors, normals=self.normals,
+                scan_points_3d=self.scan_points_3d, scan_normals=self.scan_normals,
+                local_frames=self.local_frames,
             )
-        print(f"---✅ 点云可视化完成---")
-        
+
         # 保存点云（无论是否可视化）
         self.save_pointcloud()
 
@@ -562,7 +503,6 @@ class InteractiveSegmentationROS2:
     
     def visualize_result(self, mask, enable_visualization=True):
         """可视化分割结果（委托给 PathVisualizer）"""
-        self.current_mask = apply_mask_shrink(self.shrink_factor, mask)
         self.visualizer.visualize_segmentation_result(
             self.original_image,
             self.current_mask,
@@ -604,7 +544,9 @@ if __name__ == "__main__":
     output_folder = "./result"
     os.makedirs(output_folder, exist_ok=True)
 
-    print(f"可选参数配置：掩码收缩器{default_shrink_factor},路径点数{default_InterPoins}，扫描方式{default_scan}，步进间隔{default_spacing}")
+    print(f"可选参数配置：掩码沿边界收缩 10 mm,路径点数{default_InterPoins}，扫描方式{default_scan}，步进间隔{default_spacing}")
     
     result = main(input_folder, output_folder)
+    if result is None or len(result) == 0:
+        sys.exit("未生成有效路径")
     print(f"✅ 处理完成，生成 {len(result)} 个路径点")

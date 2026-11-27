@@ -188,6 +188,7 @@ class PathOptimizer:
         scan_normals = []
         scan_Points = []
         scan_orig_indices = []
+        pixel_to_index = None
 
         # 分组：按 orig_idx 把点分到各段
         from collections import defaultdict

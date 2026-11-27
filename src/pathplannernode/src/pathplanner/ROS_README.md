@@ -28,34 +28,38 @@
 
 ### 功能描述
 
-基于 SAM2 分割和注意力机制的超声扫描路径规划节点，支持两种触发模式：
+SAM2 根据彩色图上的像素提示分割试件。节点使用最新的彩色图和已配准的同尺寸深度图，按候选分数依次检查连通域、正负提示、收缩后的面积和原始有效深度比例。分割失败时本次不发布路径。
 
-- **话题触发模式**: 接收 `/click_point` 话题的像素坐标触发路径规划
-- **交互模式**: 通过 OpenCV 弹窗手动选择点击点（设置 `interactive_mode:=true`）
+- `/click_point` 保持单个正点直接触发。
+- `/path_planner/prompts` 一次提交同一目标的 `points`、`labels` 和可选 `bbox`。像素原点在图像左上角，点的格式为 `[x, y]`，标签 `1` 表示前景、`0` 表示背景。省略标签时各点均为前景。框为 `[x1, y1, x2, y2]`，可单独使用。
+- `interactive_mode:=true` 在收到彩色图和深度图后打开实时预览。第一次加点或开始画框时冻结当前帧，左键加正点，右键加负点，左键拖动设框。`U` 撤销，`R` 清空并恢复实时预览，Enter 确认后填补深度并规划，`Q` 或 Esc 退出窗口。同一冻结帧内的提示修改复用 SAM2 图像特征。
 
-同时，节点会发布相机到机械臂的 TF 变换（`arm1_tool_link` → `camera_link`）。
+话题示例（坐标按当前画面填写）：
+
+```bash
+ros2 topic pub --once /path_planner/prompts std_msgs/msg/String \
+  'data: "{\"points\": [[390,120],[30,40]], \"labels\": [1,0], \"bbox\": [270,55,570,270]}"'
+```
 
 ### 订阅话题
 
 | 话题名 | 类型 | 默认话题 | 描述 |
 |--------|------|----------|------|
 | 彩色图像 | `sensor_msgs/Image` | `color/image_raw` | 彩色图像 (BGR8) |
-| 深度图像 | `sensor_msgs/Image` | `depth/image_raw` | 深度图像 (16UC1 或 32FC1) |
+| 深度图像 | `sensor_msgs/Image` | `depth/image_raw` | 与彩色图配准，16UC1 单位 mm，32FC1 单位 m |
 | 点击点 | `geometry_msgs/PointStamped` | `/click_point` | 点击点像素坐标 (x, y) |
+| 分割提示 | `std_msgs/String` | `/path_planner/prompts` | 同一个目标的一组像素点、标签及目标框，内容为 JSON |
 
 ### 发布话题
 
 | 话题名 | 类型 | 默认话题 | 描述 |
 |--------|------|----------|------|
-| 3D 路径 | `sensor_msgs/PointCloud2` | `/path_planner/path_3d` | 3D 路径点 [x,y,z,rx,ry,rz]（单位：mm + 弧度） |
+| 3D 路径 | `sensor_msgs/PointCloud2` | `/path_planner/path_3d` | 3D 路径点 [x,y,z,rx,ry,rz]（单位：米和弧度） |
 | 笛卡尔路径 | `geometry_msgs/PoseArray` | `/path_planner/cartesian_path` | 笛卡尔路径（位置单位 m，姿态为四元数） |
 
-### TF 发布
+### TF 查询
 
-- **父坐标系**: `arm1_tool_link`（机械臂末端关节）
-- **子坐标系**: `camera_link`（相机）
-- **发布频率**: 10 Hz
-- **用途**: 手眼标定，将相机坐标系下的路径点转换到机械臂基坐标系
+节点通过 TF 将路径从 `camera_color_frame` 转到 `arm2_cartesionbase_link`，并按 `arm2_tool_link` 与 `arm2_toolscan_link` 的变换补偿探头偏移。
 
 ### 参数说明
 
@@ -68,14 +72,20 @@
 | `output_cartesian_path_topic` | string | `/path_planner/cartesian_path` | 笛卡尔路径输出话题名 |
 | `scan_mode` | string | `Long` | 扫描模式: `Long` / `Short` |
 | `spacing` | int | `10` | 步进间隔（像素） |
-| `shrink_factor` | int | `12` | 掩码收缩因子（像素） |
+| `shrink_factor` | int | `-1` | `-1` 使用毫米边界，`>=0` 使用固定像素半径，`0` 关闭收缩 |
+| `mask_safety_margin_mm` | float | `10.0` | 按掩码内原始深度中位数和相机内参换算像素半径 |
+| `mask_min_area_ratio` | float | `0.0005` | 收缩后掩码占全图面积的下限 |
+| `mask_max_area_ratio` | float | `0.95` | 收缩后掩码占全图面积的上限 |
+| `mask_min_depth_valid_ratio` | float | `0.5` | 掩码内填洞前有效深度的比例下限 |
 | `fx` | float | `498.3686770748583` | 相机内参 fx |
 | `fy` | float | `501.9355502582987` | 相机内参 fy |
 | `cx` | float | `314.3019441792476` | 相机内参 cx（主点 x） |
 | `cy` | float | `225.6695918834769` | 相机内参 cy（主点 y） |
-| `model_path` | string | `''` | SAM2 模型路径 |
+| `model_path` | string | `''` | 显式权重路径。默认优先查找 `sam2model/sam2.1_b.pt`，找不到时查找本地 Large 权重 |
+| `sam_device` | string | `auto` | 自动选择 CUDA 或 CPU，也可以指定 `cpu` 或 `cuda:0` |
+| `sam_confidence` | float | `0.25` | SAM2 推理置信度阈值 |
 | `interactive_mode` | bool | `false` | 是否启用交互模式（OpenCV 弹窗） |
-| `enable_visualization` | bool | `true` | 是否启用可视化 |
+| `enable_visualization` | bool | `false` | 是否显示规划结果窗口 |
 
 ---
 
@@ -140,8 +150,7 @@ ros2 run pathplanner pathplanner_ros2_node \
 ### 方式 2: 使用启动文件
 
 ```bash
-# 如果有 launch 文件
-ros2 launch pathplanner pathplanner_launch.py
+ros2 launch pathplanner ros2_pathplanner_launch.py interactive_mode:=true
 ```
 
 ### 方式 3: 使用参数文件
@@ -181,8 +190,8 @@ ros2 run pathplanner pathplanner_ros2_node --ros-args --params-file params.yaml
 
 | 话题 | 坐标系 | 位置单位 | 姿态表示 |
 |------|--------|----------|----------|
-| `/path_planner/path_3d` | `camera_link` | 毫米 (mm) | 欧拉角 (rx, ry, rz)，单位：弧度 |
-| `/path_planner/cartesian_path` | `camera_link` | 米 (m) | 四元数 (x, y, z, w) |
+| `/path_planner/path_3d` | `camera_color_frame` | 米 (m) | 欧拉角 (rx, ry, rz)，单位：弧度 |
+| `/path_planner/cartesian_path` | `arm2_cartesionbase_link` | 米 (m) | 四元数 (x, y, z, w) |
 
 ### 坐标转换流程
 
@@ -195,25 +204,6 @@ ros2 run pathplanner pathplanner_ros2_node --ros-args --params-file params.yaml
         ↓
 发布到 ROS 话题
 ```
-
-### TF 变换关系
-
-```
-arm1_tool_link (机械臂末端)
-        │
-        │ TF: 手眼标定变换
-        ▼
-camera_link (相机)
-        │
-        │ 路径点在此坐标系下
-        ▼
-路径点 (x, y, z, rx, ry, rz)
-```
-
-**TF 变换参数**（在代码中硬编码）：
-
-- **平移**: `[-23.88, -215.28, 141.76]` mm
-- **旋转（四元数）**: `[-0.747, 0.001, -0.006, 0.665]` (x, y, z, w)
 
 ---
 
@@ -241,7 +231,7 @@ ros2 topic echo /path_planner/cartesian_path
 ros2 run pathplanner pathplanner_ros2_node --ros-args -p interactive_mode:=true
 ```
 
-然后会弹出 OpenCV 窗口，在图像上点击选择目标区域。
+在 OpenCV 窗口用正负点或框修正目标掩码，按 Enter 确认。
 
 ### 查看输出
 
@@ -285,18 +275,18 @@ ros2 topic info /path_planner/cartesian_path
 ros2 run tf2_tools view_frames
 
 # 实时查看 TF 变换
-ros2 run tf2_ros tf2_echo arm1_tool_link camera_link
+ros2 run tf2_ros tf2_echo arm2_cartesionbase_link camera_color_frame
 ```
 
 ---
 
 ## 注意事项
 
-1. **模型依赖**: 节点需要 SAM2 模型支持，确保 `model_path` 参数指向正确的模型文件路径
+1. **模型依赖**：把 Base 权重放在 `pathplanner/sam2model/sam2.1_b.pt`（Python 模块目录内），构建时会随包安装。权重文件由 Git 忽略，部署到其他机器时需要随部署分发权重或设置 `model_path`。
 
-2. **相机内参**: 默认内参针对 RealSense D435 相机，如果使用其他相机需要修改 `fx`, `fy`, `cx`, `cy` 参数
+2. **相机内参**：启动参数文件使用 Astra S 的标定值。换相机或分辨率时，设置与输入图像坐标匹配的 `fx`、`fy`、`cx`、`cy`。
 
-3. **TF 标定**: 手眼标定参数（`arm1_tool_link` → `camera_link`）在代码中硬编码，如果相机安装位置改变需要更新代码
+3. **TF 标定**：换相机安装位置时，更新 TF 树里的手眼标定变换。
 
 4. **深度图格式**: 确保深度图像的单位正确（通常为毫米），且与彩色图像对齐
 

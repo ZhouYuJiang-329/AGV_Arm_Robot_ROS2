@@ -7,7 +7,15 @@ pathplanner_ros2_node:
     cy: 238.54
     scan_mode: "Short"  
     spacing: 8
-    shrink_factor: 10
+    model_path: ""
+    sam_device: "auto"
+    sam_confidence: 0.25
+    prompt_topic: "/path_planner/prompts"
+    shrink_factor: -1  # -1 selects the metric margin, >= 0 is the legacy pixel radius
+    mask_safety_margin_mm: 10.0
+    mask_min_area_ratio: 0.0005
+    mask_max_area_ratio: 0.95
+    mask_min_depth_valid_ratio: 0.5
     interpolation_points: 5
     attention_method: "EGA"
     interactive_mode: false
