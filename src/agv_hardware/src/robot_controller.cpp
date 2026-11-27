@@ -604,7 +604,7 @@ bool RobotController::sendNrtCartesianCommand(const std::vector<std::array<doubl
                 std::cerr << "[RobotController] 笛卡尔点：" << point[0] << ", " << point[1] << ", " << point[2] << ", "
                           << point[3] << ", " << point[4] << ", " << point[5] << std::endl;
                 rokae::MoveLCommand cmd(target);
-                cmd.speed = speed > 0 ? speed : 100.0;  // mm/s
+                cmd.speed = speed > 0 ? speed : 200.0;  // mm/s
                 cmd.zone = 0.5;  // mm
                 
                 ec_.clear();
