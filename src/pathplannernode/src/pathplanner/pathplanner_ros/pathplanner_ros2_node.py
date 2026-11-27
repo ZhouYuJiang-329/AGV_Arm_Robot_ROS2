@@ -9,7 +9,8 @@ import json
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, Image, CameraInfo
 from sensor_msgs_py import point_cloud2 as pc2
 from std_msgs.msg import Header, String
@@ -22,8 +23,11 @@ import time
 
 # 导入路径规划模块
 from pathplanner.attention_path_ros2 import InteractiveSegmentationROS2
-from pathplanner.sam_segmentation import validate_prompts
-from tf2_ros import Buffer, TransformListener
+from pathplanner.sam_segmentation import select_interactive_mask, validate_prompts
+from tf2_ros import Buffer, TransformException, TransformListener
+from visualization_msgs.msg import MarkerArray
+
+from .batch_preview import build_batch_markers, save_batch_preview
 
 class PathPlannerROS2Node(Node):
     """
@@ -65,7 +69,9 @@ class PathPlannerROS2Node(Node):
                 ('sam_device', 'auto'),
                 ('sam_confidence', 0.25),
                 ('enable_visualization', False),
-                ('interactive_mode', False),  # 是否启用交互模式
+                ('interactive_mode', False),
+                ('batch_mode', False),
+                ('batch_max_rgbd_skew_ms', 100.0),  # 是否启用交互模式
             ]
         )
         
@@ -77,7 +83,9 @@ class PathPlannerROS2Node(Node):
         self.output_3d_path_topic = self.get_parameter('output_3d_path_topic').value
         self.output_cartesian_path_topic = self.get_parameter('output_cartesian_path_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
-        self.interactive_mode = self.get_parameter('interactive_mode').value
+        self.batch_mode = self.get_parameter('batch_mode').value
+        self.interactive_mode = self.batch_mode or self.get_parameter('interactive_mode').value
+        self.batch_max_rgbd_skew_ms = self.get_parameter('batch_max_rgbd_skew_ms').value
         # QoS 配置
         qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -92,24 +100,29 @@ class PathPlannerROS2Node(Node):
         self.depth_sub = self.create_subscription(
             Image, self.depth_topic, self.depth_callback, qos
         )
-        self.click_sub = self.create_subscription(
-            PointStamped, self.click_point_topic, self.click_callback, qos
-        )
-        
-        self.prompt_sub = self.create_subscription(
-            String, self.prompt_topic, self.prompt_callback, qos
-        )
+        if self.batch_mode:
+            preview_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.batch_preview_pub = self.create_publisher(
+                MarkerArray, '/path_planner/batch_preview', preview_qos
+            )
+        else:
+            self.click_sub = self.create_subscription(
+                PointStamped, self.click_point_topic, self.click_callback, qos
+            )
+            self.prompt_sub = self.create_subscription(
+                String, self.prompt_topic, self.prompt_callback, qos
+            )
+            self.path_3d_pub = self.create_publisher(PointCloud2, self.output_3d_path_topic, 10)
+            self.cartesian_path_pub = self.create_publisher(PoseArray, self.output_cartesian_path_topic, 10)
 
-        # 发布话题
-        self.path_3d_pub = self.create_publisher(PointCloud2, self.output_3d_path_topic, 10)
-        self.cartesian_path_pub = self.create_publisher(PoseArray, self.output_cartesian_path_topic, 10)
-        
         # 工具
         self.bridge = CvBridge()
         
         # 数据缓存
         self.latest_color = None
         self.latest_depth = None
+        self.color_sample = self.depth_sample = None
+        self.batch_status = ''
         self.processing = False
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -123,8 +136,11 @@ class PathPlannerROS2Node(Node):
         self.get_logger().info('PathPlannerROS2Node 初始化完成')
         self.get_logger().info(f'订阅彩色图: {self.color_topic}')
         self.get_logger().info(f'订阅深度图: {self.depth_topic}')
-        self.get_logger().info(f'订阅点击点: {self.click_point_topic}')
-        self.get_logger().info(f'订阅 SAM2 提示: {self.prompt_topic}')
+        if self.batch_mode:
+            self.get_logger().info('批量预览话题: /path_planner/batch_preview')
+        else:
+            self.get_logger().info(f'订阅点击点: {self.click_point_topic}')
+            self.get_logger().info(f'订阅 SAM2 提示: {self.prompt_topic}')
         self.get_logger().info(f'交互模式: {self.interactive_mode}')
         
         if self.interactive_mode:
@@ -133,6 +149,7 @@ class PathPlannerROS2Node(Node):
         """彩色图像回调"""
         try:
             self.latest_color = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            self.color_sample = (self.latest_color, msg.header.stamp)
             self.get_logger().debug(f'收到彩色图像: {self.latest_color.shape}')
         except Exception as e:
             self.get_logger().error(f'处理彩色图像失败: {e}')
@@ -144,6 +161,7 @@ class PathPlannerROS2Node(Node):
             if msg.encoding == '32FC1':
                 depth = depth * 1000.0  # REP 118: float depth is in meters
             self.latest_depth = depth
+            self.depth_sample = (depth, msg.header.stamp)
             self.get_logger().debug(f'收到深度图像: {self.latest_depth.shape}')
         except Exception as e:
             self.get_logger().error(f'处理深度图像失败: {e}')
@@ -192,6 +210,12 @@ class PathPlannerROS2Node(Node):
     def interactive_loop(self):
         """Open a live preview once both image streams have arrived."""
         while rclpy.ok():
+            if self.batch_mode:
+                frame = self.latest_batch_frame()
+                if frame is not None and self.process_batch(frame) is False:
+                    return
+                time.sleep(0.1)
+                continue
             with self.lock:
                 color, depth = self.latest_color, self.latest_depth
                 ready = color is not None and depth is not None and not self.processing
@@ -201,28 +225,30 @@ class PathPlannerROS2Node(Node):
                 return
             time.sleep(0.1)
 
+    def configure_planner(self):
+        if self.planner is None:
+            self.planner = InteractiveSegmentationROS2(
+                fx=self.get_parameter('fx').value, fy=self.get_parameter('fy').value,
+                cx=self.get_parameter('cx').value, cy=self.get_parameter('cy').value,
+                model_path=self.get_parameter('model_path').value,
+                sam_device=self.get_parameter('sam_device').value,
+                sam_confidence=self.get_parameter('sam_confidence').value,
+                # Keep the projection convention paired with the hand-eye TF.
+                image_horizontally_flipped=False,
+            )
+        self.planner.shrink_factor = self.get_parameter('shrink_factor').value
+        self.planner.safety_margin_mm = self.get_parameter('mask_safety_margin_mm').value
+        self.planner.min_mask_area_ratio = self.get_parameter('mask_min_area_ratio').value
+        self.planner.max_mask_area_ratio = self.get_parameter('mask_max_area_ratio').value
+        self.planner.min_depth_valid_ratio = self.get_parameter('mask_min_depth_valid_ratio').value
+        self.planner.path_generator.scan_mode = self.get_parameter('scan_mode').value
+        self.planner.path_generator.spacing = self.get_parameter('spacing').value
+
     def process_pipeline(self, color, depth, *, points=None, labels=None, bbox=None,
                          interactive=False):
         try:
-            if self.planner is None:
-                self.planner = InteractiveSegmentationROS2(
-                    fx=self.get_parameter('fx').value, fy=self.get_parameter('fy').value,
-                    cx=self.get_parameter('cx').value, cy=self.get_parameter('cy').value,
-                    model_path=self.get_parameter('model_path').value,
-                    sam_device=self.get_parameter('sam_device').value,
-                    sam_confidence=self.get_parameter('sam_confidence').value,
-                    # Keep the projection convention paired with the hand-eye TF.
-                    image_horizontally_flipped=False,
-                )
+            self.configure_planner()
             self.planner.set_depth(depth)
-            self.planner.shrink_factor = self.get_parameter('shrink_factor').value
-            self.planner.safety_margin_mm = self.get_parameter('mask_safety_margin_mm').value
-            self.planner.min_mask_area_ratio = self.get_parameter('mask_min_area_ratio').value
-            self.planner.max_mask_area_ratio = self.get_parameter('mask_max_area_ratio').value
-            self.planner.min_depth_valid_ratio = self.get_parameter('mask_min_depth_valid_ratio').value
-            self.planner.path_generator.scan_mode = self.get_parameter('scan_mode').value
-            self.planner.path_generator.spacing = self.get_parameter('spacing').value
-
             _, local_frames, _ = self.planner.process_pipeline(
                 color_image=color, points=points, labels=labels, bbox=bbox,
                 interactive=interactive, enable_visualization=self.enable_visualization,
@@ -254,6 +280,107 @@ class PathPlannerROS2Node(Node):
 
     def latest_rgbd(self):
         return self.latest_color, self.latest_depth
+
+    def latest_batch_frame(self):
+        color_sample, depth_sample = self.color_sample, self.depth_sample
+        if color_sample is None or depth_sample is None:
+            return None
+        color, stamp = color_sample
+        depth, depth_stamp = depth_sample
+        skew_ms = abs(Time.from_msg(stamp).nanoseconds - Time.from_msg(depth_stamp).nanoseconds) / 1e6
+        if skew_ms > self.batch_max_rgbd_skew_ms:
+            self.get_logger().warn(f'等待时间接近的 RGB-D 帧，当前相差 {skew_ms:.1f} ms',
+                                   throttle_duration_sec=5.0)
+            return None
+        return color, depth, stamp
+
+    def process_batch(self, initial_frame):
+        """Edit and plan a batch while keeping its acquisition frame and transform fixed."""
+        self.configure_planner()
+        prepared_frame = frozen_frame = None
+        camera_to_base = None
+
+        def freeze(frame):
+            nonlocal frozen_frame, camera_to_base
+            if frame is frozen_frame:
+                return
+            frozen_frame = frame
+            camera_to_base = None
+            stamp = Time.from_msg(frame[2])
+            if stamp.nanoseconds == 0:
+                self.get_logger().warn('图像没有时间戳，批量预览使用相机坐标系')
+                return
+            try:
+                camera_to_base = self.tf_buffer.lookup_transform(
+                    'arm2_cartesionbase_link', 'camera_color_frame', stamp,
+                    timeout=rclpy.duration.Duration(seconds=0.25)
+                )
+            except TransformException:
+                self.get_logger().warn('冻结帧没有对应的臂基座 TF，批量预览使用相机坐标系')
+
+        def segment(frame, points, labels, bbox):
+            nonlocal prepared_frame
+            if frame is not prepared_frame:
+                self.planner.original_image = frame[0]
+                self.planner.set_depth(frame[1])
+                prepared_frame = frame
+            mask = self.planner.perform_segmentation(points, labels, bbox)
+            return mask, self.planner.mask_quality_report
+
+        selection = select_interactive_mask(
+            initial_frame, segment, rclpy.ok, latest_frame=self.latest_batch_frame,
+            batch=True, on_freeze=freeze, initial_status=self.batch_status,
+        )
+        if selection is None or not rclpy.ok():
+            return False
+
+        frame, objects = selection
+        header = Header(
+            stamp=frame[2],
+            frame_id='arm2_cartesionbase_link' if camera_to_base else 'camera_color_frame',
+        )
+        results = []
+        for selected in objects:
+            if not rclpy.ok():
+                return False
+            try:
+                self.planner.plan_selected_mask(selected.mask, save_artifacts=False)
+                points = self.planner.local_frames_to_scan_points()
+                if not points or not np.isfinite(points).all():
+                    raise ValueError('未生成有效位姿')
+                poses = [self.batch_pose(point, camera_to_base) for point in points]
+                error = None
+            except Exception as exc:
+                poses, error = [], str(exc)
+                self.get_logger().warn(f'物体 #{selected.object_id} 规划失败: {error}')
+            results.append((selected, poses, error))
+
+        if rclpy.ok():
+            self.batch_preview_pub.publish(build_batch_markers(header, results))
+            try:
+                output = save_batch_preview(header, results, camera_to_base)
+                self.get_logger().info(f'批量结果已保存: {output}')
+            except OSError as exc:
+                self.get_logger().error(f'保存批量结果失败: {exc}')
+            count = sum(bool(poses) for _, poses, _ in results)
+            failures = ', '.join(f'#{obj.object_id}' for obj, _, error in results if error)
+            self.batch_status = f'Last batch: {count}/{len(results)} paths'
+            if failures:
+                self.batch_status += f' | Failed {failures}; see terminal'
+            self.get_logger().info(f'批量预览完成: {count}/{len(results)} 个物体，坐标系 {header.frame_id}')
+
+    def batch_pose(self, point, camera_to_base):
+        stamped = PoseStamped()
+        stamped.pose.position.x, stamped.pose.position.y, stamped.pose.position.z = (
+            float(value) / 1000.0 for value in point[:3]
+        )
+        orientation = stamped.pose.orientation
+        orientation.x, orientation.y, orientation.z, orientation.w = map(
+            float, self.euler_to_quaternion(*point[3:])
+        )
+        if camera_to_base is not None:
+            return do_transform_pose_stamped(stamped, camera_to_base).pose
+        return stamped.pose
 
     def publish_3d_path(self, points_6d):
         """发布 3D 路径点 (PointCloud2)

@@ -1,9 +1,13 @@
 import os
+from pathlib import Path
+
+import pathplanner
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 
 
@@ -42,6 +46,14 @@ def generate_launch_description():
     model_path_arg = DeclareLaunchArgument('model_path', default_value='')
     interactive_mode_arg = DeclareLaunchArgument(
         'interactive_mode', default_value='false', choices=['false', 'true']
+    )
+    batch_mode_arg = DeclareLaunchArgument(
+        'batch_mode', default_value='false', choices=['false', 'true'],
+        description='交互选择多个物体，只发布批量规划预览',
+    )
+    preview_rviz_arg = DeclareLaunchArgument(
+        'preview_rviz', default_value=LaunchConfiguration('batch_mode'),
+        choices=['false', 'true'],
     )
     
     interpolation_points_arg = DeclareLaunchArgument(
@@ -101,6 +113,7 @@ def generate_launch_description():
                 'click_point_topic': LaunchConfiguration('click_point_topic'),
                 'model_path': ParameterValue(LaunchConfiguration('model_path'), value_type=str),
                 'interactive_mode': ParameterValue(LaunchConfiguration('interactive_mode'), value_type=bool),
+                'batch_mode': ParameterValue(LaunchConfiguration('batch_mode'), value_type=bool),
                 'mask_safety_margin_mm': ParameterValue(
                     LaunchConfiguration('mask_safety_margin_mm'), value_type=float),
                 'shrink_factor': ParameterValue(LaunchConfiguration('shrink_factor'), value_type=int),
@@ -115,6 +128,12 @@ def generate_launch_description():
             # ('input/camera_info', '/camera/color/camera_info'),
         ]
     )
+    preview_rviz = Node(
+        package='rviz2', executable='rviz2', output='screen',
+        arguments=['-d', str(Path(pathplanner.__file__).resolve().parent
+                             / 'rviz' / 'batch_preview.rviz')],
+        condition=IfCondition(LaunchConfiguration('preview_rviz')),
+    )
     
     return LaunchDescription([
         scan_mode_arg,
@@ -123,6 +142,8 @@ def generate_launch_description():
         mask_margin_arg,
         model_path_arg,
         interactive_mode_arg,
+        batch_mode_arg,
+        preview_rviz_arg,
         interpolation_points_arg,
         attention_method_arg,
         k_neighbors_arg,
@@ -130,5 +151,6 @@ def generate_launch_description():
         trigger_mode_arg,
         auto_center_arg,
         click_point_topic_arg,
-        pathplanner_ros2_node
+        pathplanner_ros2_node,
+        preview_rviz,
     ])

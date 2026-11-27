@@ -87,6 +87,7 @@ def setup(context):
                     'output_3d_path_topic': '/path_planner/path_3d',
                     'output_cartesian_path_topic': '/path_planner/cartesian_path',
                     'interactive_mode': value('interactive_mode') == 'true',
+                    'batch_mode': value('batch_mode') == 'true',
                     'enable_visualization': value('enable_visualization') == 'true',
                 },
             ],
@@ -107,6 +108,7 @@ def generate_launch_description():
             description='false: read-only/unpowered; true: power arm and execute planned paths',
         ),
         DeclareLaunchArgument('interactive_mode', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('batch_mode', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('enable_visualization', default_value='false', choices=['false', 'true']),
         OpaqueFunction(function=setup),
     ])

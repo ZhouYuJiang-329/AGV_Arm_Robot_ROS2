@@ -50,6 +50,22 @@ ros2 topic pub --once /path_planner/prompts std_msgs/msg/String \
 | 点击点 | `geometry_msgs/PointStamped` | `/click_point` | 点击点像素坐标 (x, y) |
 | 分割提示 | `std_msgs/String` | `/path_planner/prompts` | 同一个目标的一组像素点、标签及目标框，内容为 JSON |
 
+### 多物体规划预览
+
+相机已经运行时，启动批量模式：
+
+```bash
+ros2 launch pathplanner ros2_pathplanner_launch.py batch_mode:=true
+```
+
+- 第一次加点或画框时冻结整批使用的彩色图和深度图。每选好一个物体，按 **A** 加入任务，再选下一个。重叠区域显示为洋红色。
+- **Tab** 切换已选物体，**E** 编辑、**D** 删除当前物体。编辑后按 **A** 保存，**C** 取消当前编辑或清空草稿，**R** 清空整批并恢复实时预览。
+- 按 **Enter** 对已保存的物体分别规划。RViz 按编号和颜色显示 `/path_planner/batch_preview`。各物体的位姿、掩码、质检结果和失败原因保存在 `~/pathplanner_result/batches/`。
+
+批量模式只发布 `MarkerArray` 预览。冻结时若取得对应图像时间戳的臂基座 TF，整批位姿都使用这份变换。否则保留在 `camera_color_frame`。使用臂基座预览时，可把 RViz 固定坐标系设为 `arm2_cartesionbase_link`。
+
+已打开 RViz 时可加 `preview_rviz:=false`，然后手动添加 `MarkerArray` 显示项。arm2 调试组合启动也支持 `batch_mode:=true`。
+
 ### 发布话题
 
 | 话题名 | 类型 | 默认话题 | 描述 |

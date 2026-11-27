@@ -100,6 +100,16 @@ Visualization Manager:
       Alpha: 1
       Axes Length: 0.08
       Axes Radius: 0.008
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: PathPlanner batch paths
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /path_planner/batch_preview
+      Value: true
   Enabled: true
   Global Options:
     Fixed Frame: base_link

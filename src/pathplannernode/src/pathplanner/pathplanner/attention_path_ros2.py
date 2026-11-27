@@ -266,20 +266,25 @@ class InteractiveSegmentationROS2:
 
         if not keep_running():
             return None, None, None
-        self.depth_map = preprocess_depth(self.raw_depth_mm)
-        self.visualize_result(self.current_mask, enable_visualization)
-        roi_img = extract_masked_roi(self.original_image, self.current_mask, background_color=(0, 0, 0))
-        if enable_visualization:
-            cv2.imshow("roi", roi_img)
-            if threading.current_thread() is threading.main_thread():
-                cv2.waitKey(500)
-            else:
-                cv2.waitKey(1)
-            cv2.destroyWindow("roi")
-            cv2.imwrite("roi.png", roi_img)
-        result_dir = os.path.expanduser("~/pathplanner_result")
-        os.makedirs(result_dir, exist_ok=True)
-        cv2.imwrite(os.path.join(result_dir, "roi.png"), roi_img)
+        return self.plan_selected_mask(self.current_mask, enable_visualization)
+
+    def plan_selected_mask(self, mask, enable_visualization=False, *, save_artifacts=True):
+        """Plan one accepted mask, reusing the prepared depth for the current frame."""
+        self.scan_points = self.scan_points_3d = self.local_frames = None
+        self.current_mask = mask
+        if self.depth_map is None:
+            self.depth_map = preprocess_depth(self.raw_depth_mm)
+        if save_artifacts:
+            self.visualize_result(mask, enable_visualization)
+            roi_img = extract_masked_roi(self.original_image, mask)
+            if enable_visualization:
+                cv2.imshow("roi", roi_img)
+                cv2.waitKey(500 if threading.current_thread() is threading.main_thread() else 1)
+                cv2.destroyWindow("roi")
+                cv2.imwrite("roi.png", roi_img)
+            result_dir = os.path.expanduser("~/pathplanner_result")
+            os.makedirs(result_dir, exist_ok=True)
+            cv2.imwrite(os.path.join(result_dir, "roi.png"), roi_img)
         
         # 2.生成彩色点云
         print(f"---3正在生成点云---")
@@ -312,15 +317,11 @@ class InteractiveSegmentationROS2:
             print("❌ 路径点生成失败，无法继续")
             return None, None, None
         
-        # 5. 可视化rgb路径
-        print(f"---✅ 路径点可视化完成---")
-        print(f"---5正在可视化路径点---")
-        self.visualizer.visualize_contour_path(
+        if save_artifacts:
+            self.visualizer.visualize_contour_path(
                 self.original_image, contour, self.scan_points,
                 save=True, show=enable_visualization
             )
-        print(f"---✅ 路径点可视化完成---")
-
 
         # 6.插值
         print(f"---6正在插值路径点,两两点插值间隔: {default_InterPoins}---")
@@ -353,7 +354,8 @@ class InteractiveSegmentationROS2:
             )
 
         # 保存点云（无论是否可视化）
-        self.save_pointcloud()
+        if save_artifacts:
+            self.save_pointcloud()
 
         # # 计算注意力热力图
         # attention_switch = "EGA"  # Geometric, Anisotropic, Advanced, EGA
