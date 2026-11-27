@@ -66,6 +66,26 @@ ros2 launch pathplanner ros2_pathplanner_launch.py batch_mode:=true
 
 已打开 RViz 时可加 `preview_rviz:=false`，然后手动添加 `MarkerArray` 显示项。arm2 调试组合启动也支持 `batch_mode:=true`。
 
+### 离线 MoveL 检查
+
+检查器读取批量结果的 `summary.json`，用 arm2 的 URDF 和 KDL 从起始关节角逐段求逆解。每个物体独立检查“起始姿态 → 第 1 点”及后续点间直线段。默认按 5 mm 或 3° 取样，沿段连续使用上一个采样点的关节角作为 IK 初值。
+
+使用记录的实际起始角，按 `arm2_joint1` 到 `arm2_joint6` 的顺序传六个弧度值：
+
+```bash
+ros2 run pathplanner movl_check /路径/summary.json \
+  --object-id 1 --start-joints "${Q1}" "${Q2}" "${Q3}" "${Q4}" "${Q5}" "${Q6}" --rviz
+```
+
+已有 arm2 关节反馈时，也可以用 `--joint-states` 代替 `--start-joints`，读取下一条包含六轴的 `/joint_states`。去掉 `--object-id` 时，各物体分别使用同一起始姿态检查，结果不含物体间转场。
+
+- 批量报告的 `scan_poses` 是探头扫描位姿，检查器用 URDF 的工具偏移换算成 `arm2_tool_link` 目标。也可输入包含 `frame_id: "arm2_cartesionbase_link"` 和 `objects` 的 JSON，每个物体提供 `object_id` 和 `sdk_poses`。每个 SDK 目标可直接填 `[x,y,z,rx,ry,rz]`，位置为米，角度为弧度。
+- 输入只有 `camera_color_frame` 时，传入采集当时保存的 `--camera-transform` JSON。字段为 `source_frame: "camera_color_frame"`、`target_frame: "arm2_cartesionbase_link"`、`translation_m` 和 `quaternion_xyzw`。已有基座坐标的批量报告可直接使用。
+- 默认生成同目录的 `movl_check.json`。红色为第一处失败，黄色为接近关节限位或奇异性的警告，绿色为采样通过，灰色为失败后无法继续传播关节解的段。报告记录目标点编号、异常在该段中的比例和位置，以及适用的关节名或求解器状态码。
+- 使用 `--rviz` 时，在 RViz 添加 `MarkerArray`，话题为 `/path_planner/movl_check`，固定坐标系为 `arm2_cartesionbase_link`，Durability 选 **Transient Local**。
+
+检查使用模型和离散采样。控制器自身的轨迹、软限位和奇异规避由珞石控制器判定。检查器只读取输入和关节反馈，发布可视化标记。
+
 ### 发布话题
 
 | 话题名 | 类型 | 默认话题 | 描述 |

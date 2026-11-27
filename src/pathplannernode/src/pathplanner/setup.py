@@ -33,6 +33,7 @@ setup(
         'console_scripts': [  
             'pathplanner_ros2_node = pathplanner_ros.pathplanner_ros2_node:main',
             'test_click_publisher = pathplanner_ros.test_click_publisher:main',
+            'movl_check = pathplanner_ros.movl_check_cli:main',
         ],
     },
 )
