@@ -28,6 +28,10 @@ message_filters、tf2_ros 和 std_srvs；缺失时用项目正常的 rosdep 流�
 默认 `execute_paths:=false`：机械臂只读、未上电；PathPlanner 可以分割并发布路径，
 但硬件会忽略路径。
 
+使用 `batch_mode:=true execute_paths:=true` 时，按 Enter 后会按加入顺序检查包含转场的
+整条路径。RViz 中查看 **Batch MoveL execution preview**，然后在批量确认窗口按 **X**，
+才会一次发布到 `/path_planner/cartesian_path`。
+
 确认没有另一个 `agv.launch.xml` 或 `ros2_control_node` 在运行，再 source 环境并启动：
 
 ```bash

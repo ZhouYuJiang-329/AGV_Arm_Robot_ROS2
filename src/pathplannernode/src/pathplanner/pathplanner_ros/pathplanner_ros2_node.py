@@ -9,9 +9,9 @@ import json
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import PointCloud2, Image, CameraInfo
+from sensor_msgs.msg import PointCloud2, Image, CameraInfo, JointState
 from sensor_msgs_py import point_cloud2 as pc2
 from std_msgs.msg import Header, String
 from geometry_msgs.msg import PointStamped, PoseArray, Pose, Point,TransformStamped, PoseStamped
@@ -28,6 +28,12 @@ from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
 
 from .batch_preview import build_batch_markers, save_batch_preview
+from .batch_execution import (
+    FEEDBACK_TOPIC, PREVIEW_TOPIC, check_batch_route, confirm_route, joint_positions, load_model,
+)
+from .movl_check_cli import report_markers, write_report
+from .movl_publish import verify_start
+from pathplanner.movl_check import BASE_LINK
 
 class PathPlannerROS2Node(Node):
     """
@@ -71,6 +77,7 @@ class PathPlannerROS2Node(Node):
                 ('enable_visualization', False),
                 ('interactive_mode', False),
                 ('batch_mode', False),
+                ('batch_execute', False),
                 ('batch_max_rgbd_skew_ms', 100.0),  # 是否启用交互模式
             ]
         )
@@ -84,8 +91,11 @@ class PathPlannerROS2Node(Node):
         self.output_cartesian_path_topic = self.get_parameter('output_cartesian_path_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
         self.batch_mode = self.get_parameter('batch_mode').value
+        self.batch_execute = self.batch_mode and self.get_parameter('batch_execute').value
         self.interactive_mode = self.batch_mode or self.get_parameter('interactive_mode').value
         self.batch_max_rgbd_skew_ms = self.get_parameter('batch_max_rgbd_skew_ms').value
+        self.arm_feedback = None
+        self.execution_model = None
         # QoS 配置
         qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -105,6 +115,11 @@ class PathPlannerROS2Node(Node):
             self.batch_preview_pub = self.create_publisher(
                 MarkerArray, '/path_planner/batch_preview', preview_qos
             )
+            if self.batch_execute:
+                self.cartesian_path_pub = self.create_publisher(PoseArray, self.output_cartesian_path_topic, 1)
+                self.execution_preview_pub = self.create_publisher(MarkerArray, PREVIEW_TOPIC, preview_qos)
+                self.arm_feedback_sub = self.create_subscription(
+                    JointState, FEEDBACK_TOPIC, self.arm_feedback_callback, qos_profile_sensor_data)
         else:
             self.click_sub = self.create_subscription(
                 PointStamped, self.click_point_topic, self.click_callback, qos
@@ -138,6 +153,8 @@ class PathPlannerROS2Node(Node):
         self.get_logger().info(f'订阅深度图: {self.depth_topic}')
         if self.batch_mode:
             self.get_logger().info('批量预览话题: /path_planner/batch_preview')
+            if self.batch_execute:
+                self.get_logger().info('批量执行模式已启用。规划后需在确认窗口按 X 发布')
         else:
             self.get_logger().info(f'订阅点击点: {self.click_point_topic}')
             self.get_logger().info(f'订阅 SAM2 提示: {self.prompt_topic}')
@@ -357,6 +374,7 @@ class PathPlannerROS2Node(Node):
 
         if rclpy.ok():
             self.batch_preview_pub.publish(build_batch_markers(header, results))
+            output = None
             try:
                 output = save_batch_preview(header, results, camera_to_base)
                 self.get_logger().info(f'批量结果已保存: {output}')
@@ -368,6 +386,59 @@ class PathPlannerROS2Node(Node):
             if failures:
                 self.batch_status += f' | Failed {failures}; see terminal'
             self.get_logger().info(f'批量预览完成: {count}/{len(results)} 个物体，坐标系 {header.frame_id}')
+            if self.batch_execute:
+                self.review_and_publish_batch(header, results, frame[0], output)
+
+    def arm_feedback_callback(self, message):
+        positions = joint_positions(message)
+        if positions is not None:
+            self.arm_feedback = (time.monotonic(), positions)
+
+    def current_arm_joints(self):
+        feedback = self.arm_feedback
+        if feedback is None or time.monotonic() - feedback[0] > 1.0:
+            raise ValueError(f'{FEEDBACK_TOPIC} 没有最近一秒的有效关节反馈')
+        return feedback[1]
+
+    def review_and_publish_batch(self, header, results, image, output):
+        # Clear the preceding execution preview if this batch cannot be prepared.
+        self.execution_preview_pub.publish(report_markers([]))
+        try:
+            if header.frame_id != BASE_LINK:
+                raise ValueError('冻结图像时没有取得臂基座 TF，请等 TF 正常后重新规划')
+            initial = self.current_arm_joints()
+            if self.execution_model is None:
+                self.execution_model = load_model()
+            report, message = check_batch_route(self.execution_model, results, initial)
+            groups = report['objects']
+            self.execution_preview_pub.publish(report_markers(groups))
+            if output is not None:
+                try:
+                    path = output / 'movl_batch.json'
+                    write_report(path, report)
+                    self.get_logger().info(f'批量执行检查已保存: {path}')
+                except OSError as exc:
+                    self.get_logger().warn(f'批量执行检查保存失败: {exc}')
+            if groups[0]['status'] not in ('pass', 'warning'):
+                failed = next(segment for segment in groups[0]['segments']
+                              if segment['status'] == 'failed')
+                codes = ', '.join(issue['code'] for issue in failed['issues'])
+                raise ValueError(f"{failed['from_label']} → {failed['to_label']}: {codes}")
+            if not confirm_route(image, report, len(message.poses), rclpy.ok) or not rclpy.ok():
+                self.batch_status = 'Last batch: preview only'
+                return
+
+            verify_start(initial, self.current_arm_joints(), tolerance_deg=1.0)
+            if self.cartesian_path_pub.get_subscription_count() == 0:
+                raise ValueError(f'{self.output_cartesian_path_topic} 没有可用订阅者')
+            message.header.stamp = self.get_clock().now().to_msg()
+            self.cartesian_path_pub.publish(message)
+            self.batch_status = f'Last batch: sent {len(message.poses)} MoveL goals'
+            self.get_logger().info(f'已向 {self.output_cartesian_path_topic} 发布一次完整路线，'
+                                   f'顺序 {report["object_order"]}，共 {len(message.poses)} 点')
+        except Exception as exc:
+            self.batch_status = 'Last batch: execution rejected; see terminal'
+            self.get_logger().warn(f'批量路线未发布: {exc}')
 
     def batch_pose(self, point, camera_to_base):
         stamped = PoseStamped()

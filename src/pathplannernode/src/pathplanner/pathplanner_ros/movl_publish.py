@@ -18,6 +18,14 @@ from .movl_check_cli import positive, read_joint_states
 TOPIC = '/path_planner/cartesian_path'
 
 
+def pose_message(pose):
+    return PoseMsg(
+        position=Point(x=float(pose.position[0]), y=float(pose.position[1]),
+                       z=float(pose.position[2])),
+        orientation=Quaternion(**dict(zip('xyzw', map(float, pose.rotation.as_quat())))),
+    )
+
+
 def load_checked_route(report):
     if report['frame_id'] != BASE_LINK or report['pose_link'] != TOOL_LINK:
         raise ValueError(f'路径必须是 {BASE_LINK} 下的 {TOOL_LINK} 位姿')
@@ -52,11 +60,7 @@ def load_checked_route(report):
         ):
             raise ValueError(f'目标 {label} 与前一段不连续')
         previous = Pose.from_json(row['target_pose'])
-        message.poses.append(PoseMsg(
-            position=Point(x=float(previous.position[0]), y=float(previous.position[1]),
-                           z=float(previous.position[2])),
-            orientation=Quaternion(**dict(zip('xyzw', map(float, previous.rotation.as_quat())))),
-        ))
+        message.poses.append(pose_message(previous))
         if row['status'] == 'warning':
             warnings.append(label)
     start = vector(report['start_joints_rad'], len(JOINT_NAMES), '报告起始关节角')

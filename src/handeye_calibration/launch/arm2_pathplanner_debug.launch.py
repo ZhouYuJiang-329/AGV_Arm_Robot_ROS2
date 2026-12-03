@@ -88,6 +88,7 @@ def setup(context):
                     'output_cartesian_path_topic': '/path_planner/cartesian_path',
                     'interactive_mode': value('interactive_mode') == 'true',
                     'batch_mode': value('batch_mode') == 'true',
+                    'batch_execute': execute_paths == 'true',
                     'enable_visualization': value('enable_visualization') == 'true',
                 },
             ],

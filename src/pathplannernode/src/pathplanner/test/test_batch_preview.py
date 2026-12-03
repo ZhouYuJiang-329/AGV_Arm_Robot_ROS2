@@ -8,6 +8,7 @@ from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
 
 from pathplanner.sam_segmentation import SelectedObject, select_interactive_mask
+from pathplanner_ros.batch_execution import confirm_route
 from pathplanner_ros.batch_preview import build_batch_markers, save_batch_preview
 
 
@@ -85,3 +86,17 @@ def test_preview_keeps_paths_separate_and_saves_individual_failures(tmp_path):
     assert len(summary['objects'][1]['scan_poses']) == 2
     assert summary['objects'][2]['error'] == 'empty route'
     assert all((output / entry['mask']).is_file() for entry in summary['objects'])
+
+
+def test_batch_release_requires_x_instead_of_enter(monkeypatch):
+    for name in ('imshow', 'destroyWindow'):
+        monkeypatch.setattr(cv2, name, Mock())
+    monkeypatch.setattr(cv2, 'getWindowProperty', lambda *_: 1)
+    image = np.zeros((120, 480, 3), dtype=np.uint8)
+    report = {'object_order': [1, 2], 'objects': [{'status': 'pass'}]}
+
+    for keys, expected in (([13, 27], False), ([13, ord('x')], True)):
+        wait_key = Mock(side_effect=keys)
+        monkeypatch.setattr(cv2, 'waitKey', wait_key)
+        assert confirm_route(image, report, 10, lambda: True) is expected
+        assert wait_key.call_count == 2

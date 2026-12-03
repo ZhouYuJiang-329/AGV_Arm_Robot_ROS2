@@ -99,3 +99,25 @@ def build_transition(objects, source_id, target_id, tool_to_scan, *,
         'probe_cruise_min_projection_m': float(tool_height + min_offset),
     }
     return route, metadata
+
+
+def build_batch_route(objects, tool_to_scan, *, up, lift_m, clearance_m):
+    """Join saved scans in selection order, adding each scan exactly once."""
+    ids = [index for index, _, _ in objects]
+    if len(ids) < 2 or len(set(ids)) != len(ids):
+        raise ValueError('批量执行需要至少两个不同的物体')
+    if any(not poses or error for _, poses, error in objects):
+        raise ValueError('批量中存在没有有效路径的物体')
+    route, transfers = [], []
+    for first, second in zip(ids, ids[1:]):
+        pair_route, transfer = build_transition(
+            objects, first, second, tool_to_scan, up=up, lift_m=lift_m,
+            clearance_m=clearance_m,
+        )
+        if route:
+            # The prior pair already ended with the first scan of this pair.
+            start = next(i for i, step in enumerate(pair_route) if step.phase == 'transition')
+            pair_route = pair_route[start:]
+        route.extend(pair_route)
+        transfers.append(transfer)
+    return route, transfers

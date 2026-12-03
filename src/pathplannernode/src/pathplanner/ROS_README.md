@@ -62,9 +62,15 @@ ros2 launch pathplanner ros2_pathplanner_launch.py batch_mode:=true
 - **Tab** 切换已选物体，**E** 编辑、**D** 删除当前物体。编辑后按 **A** 保存，**C** 取消当前编辑或清空草稿，**R** 清空整批并恢复实时预览。
 - 按 **Enter** 对已保存的物体分别规划。RViz 按编号和颜色显示 `/path_planner/batch_preview`。各物体的位姿、掩码、质检结果和失败原因保存在 `~/pathplanner_result/batches/`。
 
-批量模式只发布 `MarkerArray` 预览。冻结时若取得对应图像时间戳的臂基座 TF，整批位姿都使用这份变换。否则保留在 `camera_color_frame`。使用臂基座预览时，可把 RViz 固定坐标系设为 `arm2_cartesionbase_link`。
+独立启动的批量模式发布 `MarkerArray` 预览。冻结时若取得对应图像时间戳的臂基座 TF，整批位姿都使用这份变换。否则保留在 `camera_color_frame`。使用臂基座预览时，可把 RViz 固定坐标系设为 `arm2_cartesionbase_link`。
 
 已打开 RViz 时可加 `preview_rviz:=false`，然后手动添加 `MarkerArray` 显示项。arm2 调试组合启动也支持 `batch_mode:=true`。
+
+#### 从批量窗口执行
+
+arm2 组合启动使用 `batch_mode:=true execute_paths:=true` 时，按 Enter 会根据加入任务的顺序连接全部物体，生成相邻物体间的转场，并使用实际六轴反馈检查整条路线。完整路线显示在 RViz 的 **Batch MoveL execution preview**，并随批次保存为 `movl_batch.json`。
+
+在 **PathPlanner - Send batch route** 窗口按 **X**，才会把整条路线一次性发给 `/path_planner/cartesian_path`。按 Esc 返回选取。若缺少冻结时的基座 TF、关节反馈失效、路线检查失败或起始关节角已经变化，终端会报告原因。工件和环境碰撞仍需单独配置场景检查。
 
 ### 离线 MoveL 检查
 

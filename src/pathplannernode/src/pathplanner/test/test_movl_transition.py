@@ -3,7 +3,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from pathplanner.movl_check import Limits, Pose, segment_samples
-from pathplanner.movl_transition import build_transition, minimum_probe_projection
+from pathplanner.movl_transition import build_batch_route, build_transition, minimum_probe_projection
 
 
 def test_rotate_at_clearance_plane_even_with_displaced_probe_tip():
@@ -38,3 +38,16 @@ def test_invalid_pair_and_empty_path_are_rejected():
         build_transition([(1, [identity], None)], 1, 1, identity, **args)
     with pytest.raises(ValueError, match='有扫描路径'):
         build_transition([(1, [], None), (2, [identity], None)], 1, 2, identity, **args)
+
+
+def test_batch_scans_three_objects_once_in_selection_order():
+    probe = Pose(np.zeros(3), Rotation.identity())
+    objects = [(index, [Pose(np.array([x, index / 10., 0.]), Rotation.identity())
+                        for x in (0.1, 0.2)], None) for index in (3, 1, 2)]
+    route, transfers = build_batch_route(objects, probe, up=[0, 0, 1],
+                                         lift_m=.06, clearance_m=.04)
+    assert [(item['from_object'], item['to_object']) for item in transfers] == [(3, 1), (1, 2)]
+    assert [step.label for step in route if '#' in step.label] == [
+        '#3:1', '#3:2', 'approach #1:1', '#1:2', 'approach #2:1', '#2:2',
+    ]
+    assert len([step for step in route if step.phase == 'transition']) == 12

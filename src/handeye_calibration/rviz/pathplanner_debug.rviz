@@ -110,6 +110,16 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /path_planner/batch_preview
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Batch MoveL execution preview
+      Topic:
+        Depth: 1
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /path_planner/batch_execution_preview
+      Value: true
   Enabled: true
   Global Options:
     Fixed Frame: base_link
