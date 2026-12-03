@@ -105,9 +105,11 @@ public:
     /**
      * @brief 等待运动完成
      * @param timeout_ms 超时时间（毫秒）
+     * @param cartesian_target 给出时，空闲状态还需通过实际末端到位检查
      * @return true=运动完成，false=超时或出错
      */
-    bool waitForMotionComplete(int timeout_ms = 10000);
+    bool waitForMotionComplete(int timeout_ms = 10000,
+                               const std::array<double, 6>* cartesian_target = nullptr);
     
     /**
      * @brief 检查是否有运动正在执行

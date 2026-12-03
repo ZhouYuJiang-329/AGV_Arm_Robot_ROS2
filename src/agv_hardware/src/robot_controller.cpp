@@ -472,12 +472,20 @@ bool RobotController::sendCartesianCommand(const std::vector<std::array<double, 
     }
 }
 
-bool RobotController::waitForMotionComplete(int timeout_ms)
+bool RobotController::waitForMotionComplete(int timeout_ms,
+                                             const std::array<double, 6>* cartesian_target)
 {
     auto start = std::chrono::steady_clock::now();
     
     while (nrt_executing_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (getPowerState() != rokae::PowerState::on) {
+            std::cerr << "[RobotController] 运动等待期间电源或安全状态异常" << std::endl;
+            ec_.clear();
+            robot_->stop(ec_);
+            nrt_executing_ = false;
+            return false;
+        }
         
         // 检查机器人实际状态
         try {
@@ -485,8 +493,14 @@ bool RobotController::waitForMotionComplete(int timeout_ms)
             auto state = robot_->operationState(ec_);
             if (!ec_) {
                 if (state == rokae::OperationState::idle) {
-                    nrt_executing_ = false;
-                    break;
+                    std::array<double, 6> actual;
+                    // Match the NRT path's 0.5 mm zone with a small feedback tolerance.
+                    if (!cartesian_target ||
+                        (readCartesianPose(actual) &&
+                         manualPoseReached(actual, *cartesian_target, 0.001, 0.005))) {
+                        nrt_executing_ = false;
+                        break;
+                    }
                 }
             }
         } catch (...) {
@@ -577,8 +591,11 @@ bool RobotController::sendNrtCartesianCommand(const std::vector<std::array<doubl
         }
       
         ec_.clear();
-        robot_->moveStart(ec_);
-        robot_->moveReset(ec_);  // 重置队列
+        robot_->moveReset(ec_);
+        if (ec_) {
+            std::cerr << "[RobotController] 重置笛卡尔命令队列失败：" << ec_.message() << std::endl;
+            return false;
+        }
         
         for (const auto& point : points) {
             if (move_type == "joint") {

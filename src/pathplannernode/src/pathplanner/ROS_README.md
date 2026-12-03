@@ -86,6 +86,29 @@ ros2 run pathplanner movl_check /路径/summary.json \
 
 检查使用模型和离散采样。控制器自身的轨迹、软限位和奇异规避由珞石控制器判定。检查器只读取输入和关节反馈，发布可视化标记。
 
+#### 两个物体之间的过渡
+
+```bash
+ros2 run pathplanner movl_check /路径/summary.json \
+  --transition 1 2 --joint-states --lift-mm 60 --clearance-mm 40 --rviz
+```
+
+`--transition 1 2` 按指定顺序连续检查：起始关节姿态 → 物体 1 扫描 → 沿末点法向退刀 → 抬升到巡航平面 → 跨越 → 在巡航平面换姿 → 下降 → 沿入口法向接近 → 物体 2 扫描。整条路线传播同一组连续 IK 初值。离线测试时可换成 `--start-joints`。相机坐标输入同样需要冻结时的基座变换。
+
+- `--up-direction X Y Z` 指定臂基座下的抬升方向，默认 `0 0 1`。巡航平面以批中已采样表面的最高投影为基准，并补偿换姿期间探头偏置扫过的高度。可用 `--obstacle-top-mm` 再提供已测量的障碍物最高投影，以基座原点为零。
+- 有已建模的 MoveIt 场景时，加 `--check-scene` 调用 `/get_planning_scene` 和 `/check_state_validity`。报告记录场景内的物体名和被拒绝采样点的碰撞对象。场景需要包含工件、夹具和实际工具的碰撞几何。空场景只能检查模型内碰撞。
+- 输出 `movl_transition.json`。RViz 沿用 `/path_planner/movl_check`，通过的转场段以青色显示。遇到碰撞或 IK 失败时标出第一处，后续段标为未检查。候选路线仅用于预览和检查，碰撞后不自动搜索绕行路线。
+
+#### 手动发布已检查的完整路线
+
+```bash
+ros2 run pathplanner movl_publish /路径/movl_transition.json
+```
+
+默认只验证报告并显示目标数。确认使用的是现场要执行的报告后，加 `--send` 将“A 扫描 → 转场 → B 扫描”一次性发布成 `/path_planner/cartesian_path` 的 `PoseArray`。目标已是 arm2 基座下的工具位姿。发布前读取实际六轴角，若与检查时的起始姿态相差过大，先从当前姿态重新运行 `movl_check`。
+
+硬件处于路径执行模式时，收到这条消息就会尝试执行。硬件日志按目标序号报告发送和到位情况，失败或超时即停止追加目标。发布端的 DDS 收包确认与硬件执行结果分别记录。
+
 ### 发布话题
 
 | 话题名 | 类型 | 默认话题 | 描述 |

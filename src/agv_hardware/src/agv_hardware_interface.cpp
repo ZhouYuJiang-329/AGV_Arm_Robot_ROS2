@@ -1,6 +1,7 @@
 #include "agv_hardware/agv_hardware.hpp"
 #include "agv_hardware/self_check_manager.hpp"
 #include <chrono>
+#include <cmath>
 #include <sstream>
 #include <iomanip>
 
@@ -180,11 +181,17 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
         "/path_planner/cartesian_path", 10,
         [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
             if (msg->poses.empty()) return;
+            if (msg->header.frame_id != "arm2_cartesionbase_link") {
+                RCLCPP_ERROR(cmd_node_->get_logger(), "拒绝笛卡尔路径，基座坐标系不匹配: %s",
+                             msg->header.frame_id.c_str());
+                return;
+            }
 
             RCLCPP_INFO(cmd_node_->get_logger(), "收到路径规划轨迹，点数: %zu (frame: %s)", 
                 msg->poses.size(), msg->header.frame_id.c_str());
 
             std::vector<std::array<double, 6>> cartesian_path;
+            cartesian_path.reserve(msg->poses.size());
             for (const auto& pose : msg->poses) {
                 // 直接使用位置（米）和四元数，转换为欧拉角
                 tf2::Quaternion q(
@@ -192,11 +199,14 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                     pose.orientation.y,
                     pose.orientation.z,
                     pose.orientation.w);
-                    // tf2::Quaternion q(
-                    // 0.13497,
-                    // 0.75322,
-                    // -0.63979,
-                    // -0.071439);
+                if (!std::isfinite(q.length2()) || q.length2() < 1e-12 ||
+                    !std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
+                    !std::isfinite(pose.position.z)) {
+                    RCLCPP_ERROR(cmd_node_->get_logger(), "拒绝笛卡尔路径，第 %zu 个位姿无效",
+                                 cartesian_path.size() + 1);
+                    return;
+                }
+                q.normalize();
                 double rx, ry, rz;
                 tf2::Matrix3x3(q).getRPY(rx, ry, rz);
 
@@ -209,15 +219,30 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                 cartesian_path.push_back(p);
             }
 
-            if (!cartesian_path.empty()) {
-                std::lock_guard<std::mutex> lock(io_mutex_);
-                if (manual_mode_.load() || config_.manual_start_unpowered) return;
-                RCLCPP_INFO(cmd_node_->get_logger(), "下发整条规划轨迹，共 %zu 个点", cartesian_path.size());
-                for(int i=0; i<cartesian_path.size(); i++){
-                    robot_controller_->sendCartesianCommand({cartesian_path[i]}, "linear", 100.0);
-                    robot_controller_->waitForMotionComplete(15000);
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            if (!accept_commands_.load() || !arm_active_ || manual_mode_.load() ||
+                config_.manual_start_unpowered) {
+                RCLCPP_WARN(cmd_node_->get_logger(), "机械臂未处于路径执行模式，已忽略本条路径");
+                return;
+            }
+            RCLCPP_INFO(cmd_node_->get_logger(), "下发整条规划轨迹，共 %zu 个点", cartesian_path.size());
+            for (std::size_t i = 0; i < cartesian_path.size(); ++i) {
+                const auto& point = cartesian_path[i];
+                if (!accept_commands_.load() || robot_controller_->getPowerState() != rokae::PowerState::on ||
+                    robot_controller_->GetRobotState() != rokae::OperationState::idle) {
+                    RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点前机械臂未就绪，停止下发", i + 1);
+                    return;
+                }
+                if (!robot_controller_->sendCartesianCommand({point}, "linear", 100.0)) {
+                    RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点发送失败，停止下发", i + 1);
+                    return;
+                }
+                if (!robot_controller_->waitForMotionComplete(30000, &point)) {
+                    RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点未确认到位，停止下发", i + 1);
+                    return;
                 }
             }
+            RCLCPP_INFO(cmd_node_->get_logger(), "笛卡尔路径执行完成，共 %zu 个点", cartesian_path.size());
         });
     
     

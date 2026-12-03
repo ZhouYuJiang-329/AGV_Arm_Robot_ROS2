@@ -1,6 +1,7 @@
 """Offline, sampled MoveL feasibility checks using the arm2 URDF chain."""
 
 from dataclasses import dataclass
+from itertools import chain
 import math
 import xml.etree.ElementTree as ET
 
@@ -209,7 +210,7 @@ def load_objects(data, model, camera_transform=None, object_id=None):
     return objects
 
 
-def check_objects(model, objects, start_joints, limits=Limits()):
+def check_objects(model, objects, start_joints, limits=Limits(), *, state_validator=None):
     start_joints = vector(start_joints, len(JOINT_NAMES), '起始关节角')
     if np.any(start_joints < model.lower) or np.any(start_joints > model.upper):
         raise ValueError('起始关节角超出 URDF 关节限位')
@@ -235,7 +236,10 @@ def check_objects(model, objects, start_joints, limits=Limits()):
                 continue
 
             issues = {}
-            for fraction, pose in segment_samples(start, target, limits):
+            samples = segment_samples(start, target, limits)
+            if index == 1 and state_validator is not None:
+                samples = chain(((0., start),), samples)
+            for fraction, pose in samples:
                 segment['samples_checked'] += 1
 
                 def issue(code, **details):
@@ -243,7 +247,7 @@ def check_objects(model, objects, start_joints, limits=Limits()):
                         issues[code] = {'code': code, 'fraction': fraction,
                                         'position_m': pose.position.tolist(), **details}
 
-                solution, solver_status = model.solve(pose, seed)
+                solution, solver_status = model.solve(pose, seed) if fraction else (seed, 0)
                 if solution is None:
                     issue('ik_failed', solver_status=solver_status)
                     failed = True
@@ -266,6 +270,12 @@ def check_objects(model, objects, start_joints, limits=Limits()):
                 ratio = model.singularity_ratio(solution)
                 if ratio <= limits.singularity_ratio:
                     issue('near_singularity', ratio=ratio)
+                if state_validator is not None:
+                    scene_error = state_validator(solution)
+                    if scene_error is not None:
+                        issue('scene_state_invalid', **scene_error)
+                        failed = True
+                        break
                 seed = solution
             segment['issues'] = list(issues.values())
             segment['status'] = 'failed' if failed else 'warning' if issues else 'pass'

@@ -84,3 +84,17 @@ def test_checks_joint_jump_and_reports_near_limit_as_warning():
     jump_issue = failed['segments'][0]['issues'][0]
     assert jump_issue['code'] == 'joint_jump'
     assert jump_issue['delta_rad'] == pytest.approx(0.3)
+
+
+def test_collision_callback_stops_continuous_route_and_reports_contacts():
+    def scene(joints):
+        if joints[0] >= 0.2:
+            return {'contacts': [['arm2_tool_link', 'fixture']]}
+        return None
+
+    [obj] = check_objects(FixtureArm(), [(1, [pose(0.3), pose(0.4)], None)], np.zeros(6),
+                          Limits(step_m=0.051), state_validator=scene)
+    assert [seg['status'] for seg in obj['segments']] == ['failed', 'unchecked']
+    [issue] = obj['segments'][0]['issues']
+    assert issue['code'] == 'scene_state_invalid'
+    assert issue['contacts'] == [['arm2_tool_link', 'fixture']]

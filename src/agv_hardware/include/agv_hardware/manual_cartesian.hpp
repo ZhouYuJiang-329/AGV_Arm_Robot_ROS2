@@ -53,13 +53,16 @@ inline bool manualCartesianTarget(const std::array<double, 6>& current,
     return true;
 }
 inline bool manualPoseReached(const std::array<double, 6>& actual,
-                              const std::array<double, 6>& target)
+                              const std::array<double, 6>& target,
+                              double position_tolerance_m = 0.0001,
+                              double angular_tolerance_rad = 0.0005)
 {
     for (double value : actual) if (!std::isfinite(value)) return false;
     for (double value : target) if (!std::isfinite(value)) return false;
     const Eigen::Matrix4d a=sdkPoseMatrix(actual), b=sdkPoseMatrix(target);
-    return (a.block<3,1>(0,3)-b.block<3,1>(0,3)).norm() <= 0.0001 &&
-        Eigen::AngleAxisd(a.block<3,3>(0,0).transpose()*b.block<3,3>(0,0)).angle() <= 0.0005;
+    return (a.block<3,1>(0,3)-b.block<3,1>(0,3)).norm() <= position_tolerance_m &&
+        Eigen::AngleAxisd(a.block<3,3>(0,0).transpose()*b.block<3,3>(0,0)).angle()
+            <= angular_tolerance_rad;
 }
 inline bool manualCartesianJointCheck(const std::array<double, 6>& start,
                                       const std::array<double, 6>& candidate,
