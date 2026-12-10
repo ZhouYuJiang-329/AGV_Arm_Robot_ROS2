@@ -118,7 +118,8 @@ class ExecutionGate(Node):
             if names.count(name) != 1:
                 return False
         if any(name in names for name in ('robot_move_node', 'universal_robot_driver',
-                                         'controller_manager', 'agv_hardware')):
+                                         'controller_manager', 'agv_hardware',
+                                         'operator_manual_agv_gate')):
             return False
         for topic in ('/cmd_vel', '/legacy_cmd_vel'):
             if self.get_subscriptions_info_by_topic(topic):

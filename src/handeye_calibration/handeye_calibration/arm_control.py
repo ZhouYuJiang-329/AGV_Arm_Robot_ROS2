@@ -63,7 +63,7 @@ class JointFeedback:
 
 
 class ArmControl:
-    def __init__(self, node):
+    def __init__(self, node, heartbeat_available=True):
         self.node = node
         prefix = node.cfg['arm_service_prefix'].rstrip('/')
         self.enable_client = node.create_client(SetBool, prefix + '/enable')
@@ -74,7 +74,9 @@ class ArmControl:
         self._pose_at = 0.0
         self.pose_subscription = node.create_subscription(
             PoseStamped, prefix + '/tcp_pose', self.receive_pose, qos_profile_sensor_data)
-        self.heartbeat = node.create_publisher(Empty, prefix + '/heartbeat', 1)
+        self.heartbeat_topic = prefix + '/heartbeat'
+        self.heartbeat = None
+        self.set_heartbeat_available(heartbeat_available)
         self.feedback = JointFeedback()
         self.power_state = None
         self._power_at = 0.0
@@ -94,6 +96,13 @@ class ArmControl:
         self._release_retry_at = 0.0
         self._unexpected_motion_at = None
         self._idle_reference = None
+
+    def set_heartbeat_available(self, available):
+        if available and self.heartbeat is None:
+            self.heartbeat = self.node.create_publisher(Empty, self.heartbeat_topic, 1)
+        elif not available and self.heartbeat is not None:
+            self.node.destroy_publisher(self.heartbeat)
+            self.heartbeat = None
 
     @property
     def busy(self):

@@ -176,14 +176,25 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
         });
 
     // 4. 轨迹路径订阅者 (PoseArray)
-    // 轨迹路径订阅者 (PoseArray)
+    cartesian_path_status_pub_ = cmd_node_->create_publisher<std_msgs::msg::String>(
+        "/arm2_path/status", 10);
     cartesian_path_sub_ = cmd_node_->create_subscription<geometry_msgs::msg::PoseArray>(
         "/path_planner/cartesian_path", 10,
         [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
-            if (msg->poses.empty()) return;
+            const auto report = [this, &msg](const char* state, const std::string& detail) {
+                std_msgs::msg::String status;
+                status.data = std::to_string(msg->header.stamp.sec) + ":" +
+                    std::to_string(msg->header.stamp.nanosec) + "|" + state + "|" + detail;
+                cartesian_path_status_pub_->publish(status);
+            };
+            if (msg->poses.empty()) {
+                report("failed", "轨迹为空");
+                return;
+            }
             if (msg->header.frame_id != "arm2_cartesionbase_link") {
                 RCLCPP_ERROR(cmd_node_->get_logger(), "拒绝笛卡尔路径，基座坐标系不匹配: %s",
                              msg->header.frame_id.c_str());
+                report("failed", "轨迹基座坐标系不匹配");
                 return;
             }
 
@@ -204,6 +215,7 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                     !std::isfinite(pose.position.z)) {
                     RCLCPP_ERROR(cmd_node_->get_logger(), "拒绝笛卡尔路径，第 %zu 个位姿无效",
                                  cartesian_path.size() + 1);
+                    report("failed", "轨迹含无效位姿");
                     return;
                 }
                 q.normalize();
@@ -223,26 +235,32 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
             if (!accept_commands_.load() || !arm_active_ || manual_mode_.load() ||
                 config_.manual_start_unpowered) {
                 RCLCPP_WARN(cmd_node_->get_logger(), "机械臂未处于路径执行模式，已忽略本条路径");
+                report("failed", "机械臂未处于路径执行模式");
                 return;
             }
+            report("executing", "驱动已接收轨迹，共 " + std::to_string(cartesian_path.size()) + " 点");
             RCLCPP_INFO(cmd_node_->get_logger(), "下发整条规划轨迹，共 %zu 个点", cartesian_path.size());
             for (std::size_t i = 0; i < cartesian_path.size(); ++i) {
                 const auto& point = cartesian_path[i];
                 if (!accept_commands_.load() || robot_controller_->getPowerState() != rokae::PowerState::on ||
                     robot_controller_->GetRobotState() != rokae::OperationState::idle) {
                     RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点前机械臂未就绪，停止下发", i + 1);
+                    report("failed", "机械臂未就绪，未下发第 " + std::to_string(i + 1) + " 点");
                     return;
                 }
                 if (!robot_controller_->sendCartesianCommand({point}, "linear", 100.0)) {
                     RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点发送失败，停止下发", i + 1);
+                    report("failed", "第 " + std::to_string(i + 1) + " 点发送失败");
                     return;
                 }
                 if (!robot_controller_->waitForMotionComplete(30000, &point)) {
                     RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点未确认到位，停止下发", i + 1);
+                    report("failed", "第 " + std::to_string(i + 1) + " 点未确认到位");
                     return;
                 }
             }
             RCLCPP_INFO(cmd_node_->get_logger(), "笛卡尔路径执行完成，共 %zu 个点", cartesian_path.size());
+            report("completed", "机械臂已完成 " + std::to_string(cartesian_path.size()) + " 个路径点");
         });
     
     

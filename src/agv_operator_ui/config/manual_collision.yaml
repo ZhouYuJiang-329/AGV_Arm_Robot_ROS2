@@ -1,0 +1,28 @@
+operator_collision_monitor:
+  ros__parameters:
+    enable_stamped_cmd_vel: false
+    base_frame_id: base_link
+    odom_frame_id: odom
+    cmd_vel_in_topic: /operator_agv/manual_raw
+    cmd_vel_out_topic: /operator_agv/manual_guarded
+    source_timeout: 0.6
+    stop_pub_timeout: 1.0
+    transform_tolerance: 0.3
+    polygons: [FootprintApproach]
+    FootprintApproach:
+      type: polygon
+      action_type: approach
+      points: '[[-0.425,-1.427],[0.425,-1.427],[0.425,1.424],[-0.425,1.424]]'
+      time_before_collision: 1.5
+      simulation_time_step: 0.1
+      min_points: 3
+      enabled: true
+    observation_sources: [front, back]
+    front:
+      type: scan
+      topic: /scan_front
+      enabled: true
+    back:
+      type: scan
+      topic: /scan_back
+      enabled: true

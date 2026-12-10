@@ -15,6 +15,7 @@
 
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/int32.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/empty.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_srvs/srv/set_bool.hpp>
@@ -134,6 +135,7 @@ private:
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr joint_cmd_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr cartesian_cmd_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr cartesian_path_sub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cartesian_path_status_pub_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr manual_feedback_pub_;
     rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr manual_power_pub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr manual_pose_pub_;

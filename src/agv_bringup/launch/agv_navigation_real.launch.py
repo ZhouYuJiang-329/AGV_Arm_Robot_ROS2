@@ -68,7 +68,8 @@ def setup(context):
     if mode == 'execute':
         new_names += [item[1] for item in EXECUTION_NODES] + ['navigation_guard']
         if any(name in names for name in ('robot_move', 'robot_move_node', 'universal_robot_driver',
-                                         'controller_manager', 'agv_hardware')):
+                                         'controller_manager', 'agv_hardware',
+                                         'operator_manual_agv_gate')):
             raise ValueError('competing chassis/control manager exists; isolate it before execute')
     if set(new_names).intersection(names):
         raise ValueError('refusing duplicate nodes: ' + str(set(new_names).intersection(names)))

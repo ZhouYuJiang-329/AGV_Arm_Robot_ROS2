@@ -9,7 +9,7 @@ import time
 import math
 
 import numpy as np
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -92,11 +92,17 @@ class ImageView(QLabel):
 class CalibrationWindow(QMainWindow):
     """UI thread only: display snapshots and submit worker commands."""
 
-    def __init__(self):
+    log_message = pyqtSignal(str)
+
+    def __init__(self, *, embedded=False, use_sim_time=False):
         super().__init__()
         self.setWindowTitle('arm2 · Astra S 手眼标定')
         self.resize(1440, 960)
-        self.setMinimumSize(1120, 760)
+        if not embedded:
+            self.setMinimumSize(1120, 760)
+        self.embedded = embedded
+        self.use_sim_time = use_sim_time
+        self.motion_available = not embedded
         self.worker = None
         self.snapshot_data = None
         self.candidate = None
@@ -115,12 +121,12 @@ class CalibrationWindow(QMainWindow):
         self.fields = {}
         root = QWidget()
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(20, 16, 20, 12)
+        layout.setContentsMargins(*(0, 0, 0, 0) if embedded else (20, 16, 20, 12))
         header = QHBoxLayout()
         heading = QVBoxLayout()
         title = QLabel('手眼标定工作台')
         title.setObjectName('title')
-        subtitle = QLabel('ARM 02  /  ASTRA S     ·     眼在手上  ·  固定棋盘格')
+        subtitle = QLabel('arm2 · Astra S · 固定棋盘格')
         subtitle.setObjectName('subtitle')
         heading.addWidget(title)
         heading.addWidget(subtitle)
@@ -131,17 +137,24 @@ class CalibrationWindow(QMainWindow):
         header.addWidget(self.phase)
         layout.addLayout(header)
         body = QSplitter(Qt.Horizontal)
-        body.addWidget(self.build_settings())
-        body.addWidget(self.build_preview())
-        body.addWidget(self.build_actions())
-        body.setSizes([260, 800, 340])
+        settings = self.build_settings()
+        preview = self.build_preview()
+        actions = self.build_actions()
+        if embedded:
+            settings.setMinimumWidth(205)
+            actions.setMinimumWidth(300)
+        body.addWidget(settings)
+        body.addWidget(preview)
+        body.addWidget(actions)
+        body.setSizes([235, 510, 315] if embedded else [260, 800, 340])
         layout.addWidget(body, 1)
         self.path_label = QLabel('数据目录：新建会话后显示。样本会自动保存。')
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.path_label.setObjectName('subtitle')
         layout.addWidget(self.path_label)
         self.setCentralWidget(root)
-        self.setStyleSheet(STYLE)
+        if not embedded:
+            self.setStyleSheet(STYLE)
         # Pull at most one latest frame per tick; never queue video Qt signals.
         self.preview_timer = QTimer(self)
         self.preview_timer.setTimerType(Qt.PreciseTimer)
@@ -153,7 +166,7 @@ class CalibrationWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 8, 0)
-        self.settings = QGroupBox('01  采集配置')
+        self.settings = QGroupBox('采集配置')
         form = QFormLayout(self.settings)
         form.setLabelAlignment(Qt.AlignLeft)
         form.setRowWrapPolicy(QFormLayout.WrapAllRows)
@@ -200,7 +213,6 @@ class CalibrationWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.settings)
-        layout.addWidget(scroll, 1)
         self.start_button = QPushButton('新建实时会话')
         self.start_button.setProperty('primary', True)
         self.start_button.clicked.connect(self.start_session)
@@ -210,10 +222,14 @@ class CalibrationWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_session)
         self.reconnect_button = QPushButton('重新订阅相机数据')
         self.reconnect_button.clicked.connect(lambda: self.command('reconnect'))
-        layout.addWidget(self.start_button)
-        layout.addWidget(self.open_button)
-        layout.addWidget(self.stop_button)
-        layout.addWidget(self.reconnect_button)
+        if not self.embedded:
+            layout.addWidget(scroll, 1)
+        for control in (self.start_button, self.open_button, self.stop_button, self.reconnect_button):
+            if self.embedded:
+                control.setProperty('compact', True)
+            layout.addWidget(control)
+        if self.embedded:
+            layout.addWidget(scroll, 1)
         return panel
 
     def build_preview(self):
@@ -230,6 +246,8 @@ class CalibrationWindow(QMainWindow):
             badges.addWidget(badge)
         layout.addLayout(badges)
         self.image = ImageView()
+        if self.embedded:
+            self.image.setMinimumHeight(155)
         layout.addWidget(self.image, 5)
         row = QHBoxLayout()
         self.preview_label = QLabel('实时预览 · 已撤销驱动水平翻转')
@@ -274,13 +292,16 @@ class CalibrationWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 0, 0, 0)
-        arm_status = QGroupBox('ARM 02 · 实际状态')
+        arm_status = QGroupBox('机械臂实际状态')
         status_layout = QVBoxLayout(arm_status)
         self.arm_status_label = QLabel('等待实际关节反馈与驱动服务')
         self.arm_status_label.setWordWrap(True)
         status_layout.addWidget(self.arm_status_label)
         self.arm_stop_button = QPushButton('停止当前运动 / 释放手动控制')
-        self.arm_stop_button.setStyleSheet('background: #8b343d; border-color: #d35d67;')
+        if self.embedded:
+            self.arm_stop_button.setProperty('danger', True)
+        else:
+            self.arm_stop_button.setStyleSheet('background: #8b343d; border-color: #d35d67;')
         self.arm_stop_button.clicked.connect(self.request_arm_stop)
         status_layout.addWidget(self.arm_stop_button)
         layout.addWidget(arm_status)
@@ -391,7 +412,7 @@ class CalibrationWindow(QMainWindow):
         control_scroll.setWidgetResizable(True)
         control_scroll.setWidget(control)
         self.arm_tabs.addTab(control_scroll, '机械臂控制')
-        workflow = QGroupBox('02  采集与求解')
+        workflow = QGroupBox('采集与求解')
         actions = QVBoxLayout(workflow)
         counts = QHBoxLayout()
         self.training_count = QLabel('0 / 20')
@@ -415,12 +436,14 @@ class CalibrationWindow(QMainWindow):
         self.solve_button = QPushButton('计算手眼标定')
         self.solve_button.clicked.connect(lambda: self.command('solve'))
         for button in (self.capture_button, self.validation_button, self.solve_button):
+            if self.embedded:
+                button.setProperty('compact', True)
             actions.addWidget(button)
         hint = QLabel('至少 15 组训练数据。请改变距离与倾角，绕不同轴旋转；避免棋盘格编号起点翻转。')
         hint.setWordWrap(True)
         hint.setObjectName('subtitle')
         actions.addWidget(hint)
-        results = QGroupBox('03  标定结果')
+        results = QGroupBox('标定结果')
         result_layout = QVBoxLayout(results)
         self.result_label = QLabel('等待求解\n\n采集训练数据和独立验证数据后，点击「计算手眼标定」。')
         self.result_label.setWordWrap(True)
@@ -441,8 +464,12 @@ class CalibrationWindow(QMainWindow):
         result_layout.addWidget(note)
         self.result_panel = results
         self.arm_tabs.addTab(results, '标定结果')
-        layout.addWidget(self.arm_tabs, 1)
-        layout.addWidget(workflow)
+        if self.embedded:
+            layout.addWidget(workflow)
+            layout.addWidget(self.arm_tabs, 1)
+        else:
+            layout.addWidget(self.arm_tabs, 1)
+            layout.addWidget(workflow)
         return panel
 
     def jog_joint(self, index, direction):
@@ -462,6 +489,14 @@ class CalibrationWindow(QMainWindow):
         if self.worker is not None:
             self.worker.submit('arm_stop')
             self.phase.setText('正在停止机械臂…')
+
+    def set_motion_available(self, available):
+        if self.motion_available == available:
+            return
+        self.motion_available = available
+        if not available and self.worker is not None and self.worker.session_path is None:
+            self.request_arm_stop()
+        self.update_controls()
 
     def on_arm_state(self, state):
         error = state.get('last_error', '')
@@ -494,11 +529,14 @@ class CalibrationWindow(QMainWindow):
                       undo_horizontal_flip=self.flip.isChecked(),
                       reliable_transport=self.reliable.isChecked(),
                       output_directory=self.output.text().strip())
+        if self.use_sim_time:
+            config['use_sim_time'] = True
         return config
 
     def start_session(self):
         try:
-            self.launch_worker(CalibrationWorker(config=self.config(), parent=self))
+            self.launch_worker(CalibrationWorker(config=self.config(), parent=self,
+                                                 require_exclusive_arm=self.embedded))
         except ValueError as exc:
             self.notify(str(exc), False)
 
@@ -579,6 +617,8 @@ class CalibrationWindow(QMainWindow):
     def command(self, operation, value=None):
         if self.worker is None or not self._ready or self._busy:
             return
+        if operation in ('arm_enable', 'arm_jog', 'arm_cartesian') and not self.motion_available:
+            return
         self._busy = True
         self.phase.setText('正在求解…' if operation == 'solve' else '正在处理…')
         self.update_controls()
@@ -594,6 +634,7 @@ class CalibrationWindow(QMainWindow):
         self.log.appendPlainText(f'{datetime.now():%H:%M:%S}  '
                                  f'{"✓" if success else "!"}  {message}')
         self.statusBar().showMessage(message)
+        self.log_message.emit(message)
 
     def on_snapshot(self, data):
         self.snapshot_data = data
@@ -753,9 +794,9 @@ class CalibrationWindow(QMainWindow):
         self.live_button.setEnabled(active and not offline)
         self.reconnect_button.setEnabled(available and not offline)
         arm = self._arm_state
-        self.arm_enable_box.setEnabled(bool(available and not offline and arm.get('services_ready')
+        self.arm_enable_box.setEnabled(bool(self.motion_available and available and not offline and arm.get('services_ready')
                                            and (arm.get('fresh') or arm.get('owned')) and not arm.get('busy')))
-        can_jog = bool(available and not offline and arm.get('enabled') and arm.get('owned')
+        can_jog = bool(self.motion_available and available and not offline and arm.get('enabled') and arm.get('owned')
                        and arm.get('stationary') and not arm.get('busy'))
         for button in self.jog_buttons:
             button.setEnabled(can_jog)

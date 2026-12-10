@@ -108,12 +108,14 @@ def generate_launch_description():
             params_file,  # 加载YAML参数文件
             {
                 # 这些参数会覆盖YAML文件中的值
-                'color_topic': '/color/image_raw',
-                'depth_topic': '/depth/image_raw',
+                'color_topic': LaunchConfiguration('color_topic'),
+                'depth_topic': LaunchConfiguration('depth_topic'),
+                'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
                 'click_point_topic': LaunchConfiguration('click_point_topic'),
                 'model_path': ParameterValue(LaunchConfiguration('model_path'), value_type=str),
                 'interactive_mode': ParameterValue(LaunchConfiguration('interactive_mode'), value_type=bool),
                 'batch_mode': ParameterValue(LaunchConfiguration('batch_mode'), value_type=bool),
+                'operator_mode': ParameterValue(LaunchConfiguration('operator_mode'), value_type=bool),
                 'mask_safety_margin_mm': ParameterValue(
                     LaunchConfiguration('mask_safety_margin_mm'), value_type=float),
                 'shrink_factor': ParameterValue(LaunchConfiguration('shrink_factor'), value_type=int),
@@ -143,6 +145,10 @@ def generate_launch_description():
         model_path_arg,
         interactive_mode_arg,
         batch_mode_arg,
+        DeclareLaunchArgument('operator_mode', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('color_topic', default_value='/color/image_raw'),
+        DeclareLaunchArgument('depth_topic', default_value='/depth/image_raw'),
+        DeclareLaunchArgument('use_sim_time', default_value='false', choices=['false', 'true']),
         preview_rviz_arg,
         interpolation_points_arg,
         attention_method_arg,

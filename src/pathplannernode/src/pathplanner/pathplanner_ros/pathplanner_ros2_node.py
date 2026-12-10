@@ -33,6 +33,7 @@ from .batch_execution import (
 )
 from .movl_check_cli import report_markers, write_report
 from .movl_publish import verify_start
+from .operator_batch import OperatorBatch
 from pathplanner.movl_check import BASE_LINK
 
 class PathPlannerROS2Node(Node):
@@ -78,6 +79,7 @@ class PathPlannerROS2Node(Node):
                 ('interactive_mode', False),
                 ('batch_mode', False),
                 ('batch_execute', False),
+                ('operator_mode', False),
                 ('batch_max_rgbd_skew_ms', 100.0),  # 是否启用交互模式
             ]
         )
@@ -90,9 +92,11 @@ class PathPlannerROS2Node(Node):
         self.output_3d_path_topic = self.get_parameter('output_3d_path_topic').value
         self.output_cartesian_path_topic = self.get_parameter('output_cartesian_path_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
-        self.batch_mode = self.get_parameter('batch_mode').value
+        self.operator_mode = self.get_parameter('operator_mode').value
+        self.batch_mode = self.operator_mode or self.get_parameter('batch_mode').value
         self.batch_execute = self.batch_mode and self.get_parameter('batch_execute').value
-        self.interactive_mode = self.batch_mode or self.get_parameter('interactive_mode').value
+        self.interactive_mode = not self.operator_mode and (
+            self.batch_mode or self.get_parameter('interactive_mode').value)
         self.batch_max_rgbd_skew_ms = self.get_parameter('batch_max_rgbd_skew_ms').value
         self.arm_feedback = None
         self.execution_model = None
@@ -147,13 +151,14 @@ class PathPlannerROS2Node(Node):
         
         # 线程锁
         self.lock = threading.Lock()
+        self.operator_batch = OperatorBatch(self) if self.operator_mode else None
         
         self.get_logger().info('PathPlannerROS2Node 初始化完成')
         self.get_logger().info(f'订阅彩色图: {self.color_topic}')
         self.get_logger().info(f'订阅深度图: {self.depth_topic}')
         if self.batch_mode:
             self.get_logger().info('批量预览话题: /path_planner/batch_preview')
-            if self.batch_execute:
+            if self.batch_execute and not self.operator_mode:
                 self.get_logger().info('批量执行模式已启用。规划后需在确认窗口按 X 发布')
         else:
             self.get_logger().info(f'订阅点击点: {self.click_point_topic}')
@@ -392,6 +397,11 @@ class PathPlannerROS2Node(Node):
     def arm_feedback_callback(self, message):
         positions = joint_positions(message)
         if positions is not None:
+            if self.operator_mode:
+                stamp = Time.from_msg(message.header.stamp).nanoseconds
+                age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+                if not stamp or not 0 <= age < .5:
+                    return
             self.arm_feedback = (time.monotonic(), positions)
 
     def current_arm_joints(self):

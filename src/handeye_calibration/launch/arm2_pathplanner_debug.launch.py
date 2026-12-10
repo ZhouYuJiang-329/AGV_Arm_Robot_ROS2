@@ -6,6 +6,7 @@ arm during hardware activation and allows each PathPlanner PoseArray to execute.
 """
 
 from pathlib import Path
+import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -13,6 +14,35 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 import xacro
+
+
+def check_operator_graph(start_camera):
+    import rclpy
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
+
+    context = Context()
+    rclpy.init(args=[], context=context, signal_handler_options=SignalHandlerOptions.NO)
+    probe = rclpy.create_node('arm2_operator_launch_probe', context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(probe)
+    try:
+        deadline = time.monotonic() + .75
+        while time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=.05)
+        conflicts = {'controller_manager', 'agv_hardware_topic_node', 'robot_state_publisher',
+                     'navigation_guard', 'bt_navigator', 'operator_manual_agv_gate',
+                     'pathplanner_ros2_node'}
+        if start_camera:
+            conflicts.update({'astraS_camera', 'astraS_camera_node', 'camera_node'})
+        found = conflicts.intersection(probe.get_node_names())
+        if found:
+            raise ValueError('已有设备或控制链路运行，请先结束：' + ', '.join(sorted(found)))
+    finally:
+        executor.shutdown()
+        probe.destroy_node()
+        rclpy.try_shutdown(context=context)
 
 
 def setup(context):
@@ -24,6 +54,9 @@ def setup(context):
         raise ValueError('execute_paths must be true or false')
     robot_ip = value('robot_ip')
     local_ip = value('local_ip')
+    start_camera = value('start_camera') == 'true'
+    if value('operator_mode') == 'true':
+        check_operator_graph(start_camera)
 
     description_share = Path(get_package_share_directory('agv_description'))
     calibration_share = Path(get_package_share_directory('handeye_calibration'))
@@ -71,10 +104,10 @@ def setup(context):
             package='controller_manager', executable='spawner', output='screen',
             arguments=['joint_state_broadcaster', '--controller-manager', '/controller_manager'],
         ),
-        Node(
+        *([Node(
             package='camera', executable='camera_node', name='astraS_camera', output='screen',
             parameters=[str(camera_share / 'config/camera_tf.yaml')],
-        ),
+        )] if start_camera else []),
         Node(
             package='pathplanner', executable='pathplanner_ros2_node',
             name='pathplanner_ros2_node', output='screen',
@@ -88,6 +121,7 @@ def setup(context):
                     'output_cartesian_path_topic': '/path_planner/cartesian_path',
                     'interactive_mode': value('interactive_mode') == 'true',
                     'batch_mode': value('batch_mode') == 'true',
+                    'operator_mode': value('operator_mode') == 'true',
                     'batch_execute': execute_paths == 'true',
                     'enable_visualization': value('enable_visualization') == 'true',
                 },
@@ -110,6 +144,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument('interactive_mode', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('batch_mode', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('operator_mode', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('start_camera', default_value='true', choices=['false', 'true']),
         DeclareLaunchArgument('enable_visualization', default_value='false', choices=['false', 'true']),
         OpaqueFunction(function=setup),
     ])

@@ -32,9 +32,10 @@ class CalibrationWorker(QThread):
     failed = pyqtSignal(str)
     arm_state = pyqtSignal(object)
 
-    def __init__(self, config=None, session_path=None, parent=None):
+    def __init__(self, config=None, session_path=None, parent=None, require_exclusive_arm=False):
         super().__init__(parent)
         self.config = config or {}
+        self.require_exclusive_arm = require_exclusive_arm
         self.session_path = Path(session_path) if session_path else None
         self.commands = Queue()
         self.node = None
@@ -111,7 +112,11 @@ class CalibrationWorker(QThread):
                 if self.node is not None:
                     self.update_preview()
                     if time.monotonic() - self._last_arm_state >= 0.1:
+                        arm_graph_available = self.arm_graph_available()
+                        if self.node.arm.enabled and not arm_graph_available:
+                            self.node.arm.stop()
                         arm_state = self.node.arm.snapshot()
+                        arm_state['services_ready'] &= arm_graph_available
                         if arm_state['fresh'] and self.node.buffer.can_transform(
                                 self.node.cfg['base_frame'], self.node.cfg['tool_frame'], Time()):
                             pose = self.node.buffer.lookup_transform(
@@ -151,6 +156,13 @@ class CalibrationWorker(QThread):
             'offline': self.session_path is not None,
         })
 
+    def arm_graph_available(self):
+        if not self.require_exclusive_arm:
+            return True
+        prefix = self.node.cfg['arm_service_prefix'].rstrip('/')
+        return (self.node.count_publishers(prefix + '/heartbeat') == 1
+                and self.node.count_services(prefix + '/enable') == 1)
+
     def execute(self, operation, value):
         try:
             if operation in ('arm_enable', 'arm_jog', 'arm_cartesian'):
@@ -159,6 +171,8 @@ class CalibrationWorker(QThread):
                     raise ValueError('该控制操作已被停止请求取消')
                 if self.node is None:
                     raise ValueError('历史会话不能控制机械臂')
+                if not self.arm_graph_available():
+                    raise ValueError('机械臂手动接口未就绪或已有其他客户端')
                 if operation == 'arm_enable':
                     self.node.arm.set_enabled(bool(value))
                 elif operation == 'arm_jog':
