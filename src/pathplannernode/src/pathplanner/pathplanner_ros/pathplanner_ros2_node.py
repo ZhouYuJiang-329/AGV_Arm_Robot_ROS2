@@ -5,6 +5,7 @@ ROS2 路径规划节点 - 完整版
 发布 3D 路径点 (PointCloud2)
 """
 import json
+from pathlib import Path
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -80,6 +81,8 @@ class PathPlannerROS2Node(Node):
                 ('batch_mode', False),
                 ('batch_execute', False),
                 ('operator_mode', False),
+                ('operator_record_directory', str(Path.home() / 'agv_scan_tasks')),
+                ('operator_require_stationary', False),
                 ('batch_max_rgbd_skew_ms', 100.0),  # 是否启用交互模式
             ]
         )
@@ -403,6 +406,8 @@ class PathPlannerROS2Node(Node):
                 if not stamp or not 0 <= age < .5:
                     return
             self.arm_feedback = (time.monotonic(), positions)
+            if self.operator_batch is not None:
+                self.operator_batch.observe_joints(positions)
 
     def current_arm_joints(self):
         feedback = self.arm_feedback

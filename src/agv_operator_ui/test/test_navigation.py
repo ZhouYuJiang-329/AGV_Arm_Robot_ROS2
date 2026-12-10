@@ -159,6 +159,19 @@ def test_navigation_map_click_preview_execute_cancel_and_arrival(monkeypatch):
         wait_until(lambda: len(nav_goals) == 2)
         arrive.set()
         wait_until(lambda: page.status.text() == '已到达目标')
+        assert not window.snap.get('task_stopped')
+        status.values = [
+            KeyValue(key='controller_connected', value='true'),
+            KeyValue(key='motion_enabled', value='true'),
+            KeyValue(key='state', value='CommandedStop'),
+            KeyValue(key='stopped_confirmed', value='true'),
+            KeyValue(key='zero_ack', value='false'),
+        ]
+        status.message = '等待零速确认'
+        wait_until(lambda: window.snap.get('guard_state') == status.message)
+        assert not window.snap.get('task_stopped')
+        status.values = [*status.values[:-1], KeyValue(key='zero_ack', value='true')]
+        wait_until(lambda: window.snap.get('task_stopped'))
         arrive.clear()
         fail.set()
         start = page.map.to_screen(3., 3.).toPoint()

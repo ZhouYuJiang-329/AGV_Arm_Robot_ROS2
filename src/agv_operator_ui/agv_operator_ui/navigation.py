@@ -91,6 +91,9 @@ class Navigation:
         self.goal_map_version = 0
         self.path = ()
         self.detail = ''
+        self.finish_sequence = 0
+        self.outcome = None
+        self.arrived_at = 0.
         self.remaining = None
         self.request_kind = None
         self.handle = None
@@ -213,6 +216,7 @@ class Navigation:
                 'path': self.path, 'goal': self.goal, 'execute': self.execute,
                 'reason': reason, 'preview_ready': preview_ready, 'busy': self.busy,
                 'navigating': self.request_kind == 'navigate',
+                'finish_sequence': self.finish_sequence, 'outcome': self.outcome,
                 'detail': self.detail, 'remaining': self.remaining}
 
     def set_execute(self, enabled):
@@ -264,6 +268,7 @@ class Navigation:
                 use_start=True, planner_id=self.config['navigation_planner'])
             client, kind = self.planner, 'preview'
         self.goal, self.path, self.remaining = coordinates, (), None
+        self.outcome = None
         self.request_kind = kind
         self.cancel_requested = False
         self.goal_stamp = Time.from_msg(goal.header.stamp).nanoseconds
@@ -333,13 +338,18 @@ class Navigation:
                     self.path = self.path_points(result.path)
                     self.finish('预览路径已生成' if self.path else '规划未返回可用路径')
                 else:
-                    self.finish('已到达目标')
+                    self.finish('已到达目标', outcome='arrived')
             else:
                 self.finish('任务失败：' + (result.error_msg or f'Nav2 错误码 {result.error_code}'))
         except Exception as error:
             self.finish('读取任务结果失败：' + str(error))
 
-    def finish(self, message):
+    def finish(self, message, outcome='ended'):
         self.detail = message
+        if self.request_kind == 'navigate':
+            self.finish_sequence += 1
+            self.outcome = outcome
+            if outcome == 'arrived':
+                self.arrived_at = time.monotonic()
         self.request_kind = self.handle = self.remaining = None
         self.cancel_requested = False

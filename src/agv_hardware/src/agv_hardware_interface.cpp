@@ -181,10 +181,12 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
     cartesian_path_sub_ = cmd_node_->create_subscription<geometry_msgs::msg::PoseArray>(
         "/path_planner/cartesian_path", 10,
         [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
-            const auto report = [this, &msg](const char* state, const std::string& detail) {
+            std::size_t completed_points = 0;
+            const auto report = [this, &msg, &completed_points](const char* state, const std::string& detail) {
                 std_msgs::msg::String status;
                 status.data = std::to_string(msg->header.stamp.sec) + ":" +
-                    std::to_string(msg->header.stamp.nanosec) + "|" + state + "|" + detail;
+                    std::to_string(msg->header.stamp.nanosec) + "|" + state + "|" +
+                    std::to_string(completed_points) + "|" + detail;
                 cartesian_path_status_pub_->publish(status);
             };
             if (msg->poses.empty()) {
@@ -258,6 +260,8 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                     report("failed", "第 " + std::to_string(i + 1) + " 点未确认到位");
                     return;
                 }
+                completed_points = i + 1;
+                report("progress", "路径点已到位");
             }
             RCLCPP_INFO(cmd_node_->get_logger(), "笛卡尔路径执行完成，共 %zu 个点", cartesian_path.size());
             report("completed", "机械臂已完成 " + std::to_string(cartesian_path.size()) + " 个路径点");

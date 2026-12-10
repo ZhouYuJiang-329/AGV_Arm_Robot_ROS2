@@ -48,9 +48,10 @@ def wait_until(predicate, step, seconds=6):
     assert predicate()
 
 
-def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch):
+def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path):
     monkeypatch.setenv('ROS_DOMAIN_ID', '148')
-    rclpy.init(args=['--ros-args', '-p', 'operator_mode:=true'])
+    rclpy.init(args=['--ros-args', '-p', 'operator_mode:=true',
+                    '-p', f'operator_record_directory:={tmp_path}'])
     qt = QApplication.instance() or QApplication([])
     node = PathPlannerROS2Node()
     camera = rclpy.create_node('scan_camera_fixture')
@@ -95,6 +96,10 @@ def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch):
         wait_until(lambda: page.state.get('state') == 'planned', frame)
         assert fake.calls == [([[20., 20.]], [1]), ([[65., 40.]], [1])]
         assert [result['count'] for result in page.state['objects']] == [2, 2]
+        record = next(tmp_path.glob('scan-*/scan.json')).parent
+        assert np.load(record / 'depth_mm.npy').shape == (60, 90)
+        assert (record / 'rgb.png').is_file()
+        assert len(list(record.glob('plan-*/mask-*.png'))) == 2
         assert not page.execute.isEnabled()
         assert node.count_publishers('/path_planner/cartesian_path') == 0
         page.clear.click()

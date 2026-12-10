@@ -51,16 +51,18 @@ class ScanPlanningRos:
         if operation == 'execute' and not self.state.get('executable'):
             return
         request = dict(owner=self.owner, op=operation)
+        if operation in {'plan', 'recheck'}:
+            self.state['executable'] = False
         if operation == 'plan':
             request['points'] = args[0]
-            self.state['executable'] = False
         if operation == 'reset':
             self.state = {}
         else:
             self.pending, self.pending_at = operation, time.monotonic()
-            self.state['state'] = {'freeze': 'freezing', 'plan': 'planning',
+            self.state['state'] = {'freeze': 'freezing', 'plan': 'planning', 'recheck': 'planning',
                                    'execute': 'submitting'}[operation]
             self.state['message'] = {'freeze': '正在冻结 RGB-D…', 'plan': '正在规划…',
+                                     'recheck': '正在检查剩余轨迹…',
                                      'execute': '正在提交执行请求…'}[operation]
         self.publisher.publish(String(data=json.dumps(request)))
         if operation == 'reset':
@@ -95,7 +97,7 @@ class ScanPlanningRos:
         if self.pending and time.monotonic() - self.pending_at > 5:
             if self.pending == 'execute':
                 self.state['message'] = '驱动确认超时，请现场核对状态，执行请求不会自动重发'
-            elif self.pending != 'plan' or not self.ready():
+            elif self.pending not in {'plan', 'recheck'} or not self.ready():
                 self.pending = None
                 self.state.update(state='error', message='规划后端未响应，请核对连接')
         return dict(self.state, ready=self.ready(), pending=self.pending is not None)
@@ -184,6 +186,7 @@ class ScanPlanningPage(QWidget):
         self.clear.setToolTip('清空选点并返回实时画面')
         self.plan = button('分割并生成轨迹', self.plan_objects)
         self.execute = button('确认执行整批', self.execute_route)
+        self.recheck = button('重查未完成物体', self.recheck_route)
         self.plan.setProperty('primary', True)
         self.execute.setProperty('primary', True)
         button('打开轨迹 RViz', rviz)
@@ -228,6 +231,11 @@ class ScanPlanningPage(QWidget):
             self.submit('scan_command', 'execute')
             self.refresh(self.state, self.live)
 
+    def recheck_route(self):
+        self.waiting = True
+        self.submit('scan_command', 'recheck')
+        self.refresh(self.state, self.live)
+
     def add_point(self, x, y):
         if self.image.selectable and len(self.points) < 20 and (x, y) not in self.points:
             self.points.append((x, y))
@@ -254,10 +262,18 @@ class ScanPlanningPage(QWidget):
         self.clear.setEnabled(not locked and frozen is not None)
         self.plan.setEnabled(editable and bool(self.points))
         self.execute.setEnabled(ready and not locked and bool(state.get('executable')))
+        self.recheck.setVisible(bool(state.get('resumable')))
+        self.recheck.setEnabled(ready and not locked)
         message = state.get('message') or ('冻结画面后，按执行顺序点击多个物体。' if ready
                                           else '等待路径规划后端')
         self.info.setText(message + (f' · 已选择 {len(self.points)} 个物体' if self.points else ''))
-        results = '\n'.join(f"#{entry['id']}  {entry['error'] or str(entry['count']) + ' 个轨迹位姿'}"
-                            for entry in state.get('objects', []))
+        completed = state.get('completed', [])
+        current = state.get('current_object')
+        results = '\n'.join(
+            f"#{entry['id']}  " + ('已完成' if entry['id'] in completed else
+                                  '执行中' if entry['id'] == current and phase == 'executing' else
+                                  '未完成，待重查' if entry['id'] == current and phase == 'failed' else
+                                  entry['error'] or f"{entry['count']} 个轨迹位姿")
+            for entry in state.get('objects', []))
         if self.results.toPlainText() != results:
             self.results.setPlainText(results)

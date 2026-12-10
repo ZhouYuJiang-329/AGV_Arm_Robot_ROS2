@@ -28,6 +28,7 @@ from .processes import Processes, launch_command
 from .ros_worker import RosWorker
 from .scan_planning import MOTION, ScanPlanningPage
 from .theme import apply_theme, label, navigation_icon, panel, tone
+from .workcell import HistoryDialog, ScanTask, WorkflowPage
 
 DEVICES = ('相机', '机械臂', 'AGV')
 
@@ -121,11 +122,17 @@ class OperatorWindow(QMainWindow):
         self.pages.addWidget(self.navigation_page)
         self.scan_page = ScanPlanningPage(self.command, self.launch_planner, self.open_planner_rviz)
         self.pages.addWidget(self.scan_page)
+        self.scan_task = ScanTask(self.processes, self.submit, self.write_log)
+        self.workflow_page = WorkflowPage(
+            self.start_scan_task, self.end_scan_task, self.task_nav_command,
+            self.task_scan_command, self.open_planner_rviz, self.open_scan_history,
+            config['task_navigation_profile'])
+        self.pages.addWidget(self.workflow_page)
         self.build_logs()
-        page_titles = ('总览', '机械臂', 'AGV', '相机', '连接与日志', '手眼标定', '导航', '路径规划')
+        page_titles = ('总览', '机械臂', 'AGV', '相机', '连接与日志', '手眼标定', '导航', '路径规划', '到站扫描')
         self.page_by_title = {name: self.pages.widget(index) for index, name in enumerate(page_titles)}
         self.nav_items = {}
-        for name in ('总览', '导航', '路径规划', '机械臂', 'AGV', '相机', '手眼标定', '连接与日志'):
+        for name in ('总览', '到站扫描', '导航', '路径规划', '机械臂', 'AGV', '相机', '手眼标定', '连接与日志'):
             item = QListWidgetItem(navigation_icon(name), name, self.nav)
             self.nav_items[name] = item
         apply_theme(self)
@@ -420,11 +427,14 @@ class OperatorWindow(QMainWindow):
             self.start_device(device)
 
     def launch_planner(self):
+        if self.scan_task.active:
+            return
         if self.snap.get('planner_running'):
             self.scan_page.info.setText('已有路径规划节点。请使用 operator_mode:=true 的启动入口。')
             return
         command = ['ros2', 'launch', 'pathplanner', 'ros2_pathplanner_launch.py',
                    'operator_mode:=true', 'preview_rviz:=false',
+                   'operator_record_directory:=' + str(Path(self.config['scan_history_directory']).expanduser()),
                    'color_topic:=' + self.config['color_topic'],
                    'depth_topic:=' + self.config['depth_topic'],
                    'use_sim_time:=' + str(self.config['use_sim_time']).lower()]
@@ -441,6 +451,9 @@ class OperatorWindow(QMainWindow):
 
     def start_device(self, device):
         if not self.snap.get('ready') or self.snap['ready'][device]:
+            return
+        if self.scan_task.active:
+            self.write_log(f'[{device}] 请在到站扫描任务结束后单独启动设备')
             return
         if device != '相机' and self.scan_motion():
             self.write_log(f'[{device}] 正在执行机械臂批量轨迹')
@@ -466,8 +479,41 @@ class OperatorWindow(QMainWindow):
         self.processes.start(device, command)
         self.seen_ready.discard(device)
 
-    def command(self, name, *args):
+    def start_scan_task(self, profile):
+        if self.calibration_live() or self.scan_motion():
+            self.scan_task.message = '请先结束实时标定或当前扫描'
+            return
+        self.scan_task.start(profile, self.snap, self.config, self.fields['arm_ip'].text().strip(),
+                             self.fields['arm_local_ip'].text().strip())
+        if self.scan_task.phase == 'starting_odometry':
+            self.submit('scan_command', 'reset')
+
+    def end_scan_task(self):
+        if self.workflow_page.scan.waiting:
+            self.scan_task.message = '请等待本次扫描操作确认后再结束任务'
+            return
+        self.scan_task.end(self.snap)
+
+    def task_nav_command(self, name, *args):
+        if self.scan_task.phase == 'navigation' and (name != 'navigation_select' or args[-1]):
+            self.submit(name, *args)
+
+    def task_scan_command(self, name, *args):
+        if self.scan_task.phase == 'scan':
+            self.submit(name, *args)
+
+    def open_scan_history(self):
+        HistoryDialog(self.config['scan_history_directory'], self).exec_()
+
+    def submit(self, name, *args):
         self.worker.commands.put((name, args))
+
+    def command(self, name, *args):
+        if self.scan_task.active and name in {'navigation_select', 'navigation_enable', 'navigation_cancel',
+                                               'scan_command', 'arm_enable', 'jog', 'cartesian', 'agv_enable'}:
+            self.write_log('[到站扫描] 请在任务页操作')
+            return
+        self.submit(name, *args)
 
     def jog(self, axis, direction):
         self.command('jog', axis, math.radians(self.joint_step.value()) * direction,
@@ -526,6 +572,7 @@ class OperatorWindow(QMainWindow):
     def sync_calibration_route(self):
         page = self.pages.currentWidget()
         active = (self.closing_at is None and not self.snap.get('fatal') and not self.scan_motion() and
+                  not self.scan_task.active and
                   QApplication.applicationState() == Qt.ApplicationActive)
         arm_route = active and page is self.page_by_title['机械臂'] and not self.calibration_live()
         if arm_route != self.arm_route:
@@ -600,6 +647,8 @@ class OperatorWindow(QMainWindow):
         self.update_motion()
         navigation = self.snap['navigation_ui']
         planning = self.snap['scan_planning']
+        self.scan_task.update(self.snap)
+        self.workflow_page.refresh(self.scan_task, self.snap)
         self.log_status('导航', navigation.get('detail') or '')
         self.log_status('路径规划任务', planning.get('message') or '')
         self.navigation_page.refresh(navigation)
@@ -649,6 +698,9 @@ class OperatorWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
+        if self.scan_task.active and (self.scan_motion() or self.workflow_page.scan.waiting):
+            self.write_log('[到站扫描] 请等待机械臂执行结果后再退出上位机')
+            return
         if self.closing_at is None:
             self.closing_at = time.monotonic()
             self.centralWidget().setEnabled(False)

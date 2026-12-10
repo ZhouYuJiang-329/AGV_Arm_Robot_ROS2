@@ -16,6 +16,8 @@ navigation_path_topic: /plan
 planning_action: /compute_path_to_pose
 navigation_planner: GridBased
 planner_model_path: ''
+task_navigation_profile: ''
+scan_history_directory: '~/agv_scan_tasks'
 feedback_timeout: 1.0
 startup_timeout: 25.0
 depth_16u_to_mm: 1.0

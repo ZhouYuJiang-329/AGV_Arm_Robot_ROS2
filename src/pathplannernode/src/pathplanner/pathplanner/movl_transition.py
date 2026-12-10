@@ -101,7 +101,7 @@ def build_transition(objects, source_id, target_id, tool_to_scan, *,
     return route, metadata
 
 
-def build_batch_route(objects, tool_to_scan, *, up, lift_m, clearance_m):
+def build_batch_route(objects, tool_to_scan, *, up, lift_m, clearance_m, obstacle_top_m=None):
     """Join saved scans in selection order, adding each scan exactly once."""
     ids = [index for index, _, _ in objects]
     if len(ids) < 2 or len(set(ids)) != len(ids):
@@ -112,7 +112,7 @@ def build_batch_route(objects, tool_to_scan, *, up, lift_m, clearance_m):
     for first, second in zip(ids, ids[1:]):
         pair_route, transfer = build_transition(
             objects, first, second, tool_to_scan, up=up, lift_m=lift_m,
-            clearance_m=clearance_m,
+            clearance_m=clearance_m, obstacle_top_m=obstacle_top_m,
         )
         if route:
             # The prior pair already ended with the first scan of this pair.

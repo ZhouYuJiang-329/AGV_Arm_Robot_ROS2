@@ -116,6 +116,8 @@ def generate_launch_description():
                 'interactive_mode': ParameterValue(LaunchConfiguration('interactive_mode'), value_type=bool),
                 'batch_mode': ParameterValue(LaunchConfiguration('batch_mode'), value_type=bool),
                 'operator_mode': ParameterValue(LaunchConfiguration('operator_mode'), value_type=bool),
+                'operator_record_directory': ParameterValue(
+                    LaunchConfiguration('operator_record_directory'), value_type=str),
                 'mask_safety_margin_mm': ParameterValue(
                     LaunchConfiguration('mask_safety_margin_mm'), value_type=float),
                 'shrink_factor': ParameterValue(LaunchConfiguration('shrink_factor'), value_type=int),
@@ -146,6 +148,7 @@ def generate_launch_description():
         interactive_mode_arg,
         batch_mode_arg,
         DeclareLaunchArgument('operator_mode', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('operator_record_directory', default_value=str(Path.home() / 'agv_scan_tasks')),
         DeclareLaunchArgument('color_topic', default_value='/color/image_raw'),
         DeclareLaunchArgument('depth_topic', default_value='/depth/image_raw'),
         DeclareLaunchArgument('use_sim_time', default_value='false', choices=['false', 'true']),

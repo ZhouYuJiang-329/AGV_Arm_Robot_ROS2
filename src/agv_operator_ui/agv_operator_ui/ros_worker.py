@@ -61,6 +61,7 @@ class OperatorRos(Node):
         self.agv_pending = None
         self.agv_pending_at = 0.0
         self.agv_diagnostics = None
+        self.task_parked = None
         self.agv_client = self.create_client(SetBool, ENABLE)
         self.agv_publisher = self.create_publisher(TwistStamped, INPUT, 1)
         self.create_subscription(Bool, ARMED, self.agv_state, 1)
@@ -115,6 +116,7 @@ class OperatorRos(Node):
             for status in message.status:
                 if status.name == '/navigation_guard':
                     self.agv_diagnostics = (time.monotonic(), status)
+                    self.agv_diagnostic_stamp = message.header.stamp
                     self.navigation_ui.guard(status)
 
     def publish_velocity(self, values):
@@ -228,6 +230,8 @@ class OperatorRos(Node):
             if status.level >= DiagnosticStatus.ERROR:
                 errors['AGV 守卫'] = guard_state
         return {'present': present, 'ready': ready, 'arm': arm, 'images': image_views,
+                'task_graph': names, 'task_stopped': self.task_stop_confirmed(now),
+                'task_parked': self.task_parked,
                 'arm_handoff': self.arm.heartbeat is None and not self.arm.busy,
                 'errors': errors, 'model': self.model(now), 'description': self.description,
                 'guard_state': guard_state,
@@ -248,6 +252,21 @@ class OperatorRos(Node):
     def sync_arm_route(self):
         if not (self.arm.busy or self.arm.enabled or self.arm.owned):
             self.arm.set_heartbeat_available(self.arm_requested)
+
+    def task_stop_confirmed(self, now):
+        if self.agv_diagnostics is None:
+            return False
+        stamp, guard = self.agv_diagnostics
+        fields = {field.key: field.value for field in guard.values}
+        return (self.navigation_ui.outcome == 'arrived' and not self.navigation_ui.busy
+                and stamp >= self.navigation_ui.arrived_at and now - stamp < .35
+                and self.navigation_ui.guard_ready
+                and now - self.navigation_ui.heartbeat_at < .4
+                and self.stamp_fresh(self.agv_diagnostic_stamp)
+                and fields.get('stopped_confirmed') == 'true'
+                and fields.get('controller_connected') == 'true'
+                and (fields.get('state') == 'Ready' or (fields.get('state') == 'CommandedStop'
+                     and fields.get('zero_ack') == 'true')))
 
     def command(self, name, args):
         if self.scan_planning.moving and (name in {'arm_enable', 'jog', 'cartesian', 'agv_enable'}
@@ -270,6 +289,10 @@ class OperatorRos(Node):
             self.navigation_ui.select(*args)
         elif name == 'navigation_cancel':
             self.navigation_ui.cancel()
+        elif name == 'task_park':
+            if args[0] == self.navigation_ui.finish_sequence and self.task_stop_confirmed(time.monotonic()):
+                self.navigation_ui.disarm('已确认底盘停稳，准备交接扫描')
+                self.task_parked = self.navigation_ui.finish_sequence
         elif name == 'scan_command':
             if args[0] == 'execute' and (self.arm.busy or self.arm.enabled or self.arm.owned
                                         or self.agv_requested or self.navigation_ui.busy):

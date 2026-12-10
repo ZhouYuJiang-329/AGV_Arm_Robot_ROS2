@@ -114,23 +114,25 @@ def setup(context):
             parameters=[
                 str(planner_share / 'config/params.yaml'),
                 {
-                    'color_topic': '/color/image_raw',
-                    'depth_topic': '/depth/image_raw',
+                    'color_topic': value('color_topic'),
+                    'depth_topic': value('depth_topic'),
                     'click_point_topic': '/click_point',
                     'output_3d_path_topic': '/path_planner/path_3d',
                     'output_cartesian_path_topic': '/path_planner/cartesian_path',
                     'interactive_mode': value('interactive_mode') == 'true',
                     'batch_mode': value('batch_mode') == 'true',
                     'operator_mode': value('operator_mode') == 'true',
+                    'operator_require_stationary': value('require_stationary') == 'true',
+                    'operator_record_directory': value('record_directory'),
                     'batch_execute': execute_paths == 'true',
                     'enable_visualization': value('enable_visualization') == 'true',
                 },
             ],
         ),
-        Node(
+        *([Node(
             package='rviz2', executable='rviz2', output='screen',
             arguments=['-d', str(rviz_config)],
-        ),
+        )] if value('rviz') == 'true' else []),
     ]
 
 
@@ -146,6 +148,11 @@ def generate_launch_description():
         DeclareLaunchArgument('batch_mode', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('operator_mode', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('start_camera', default_value='true', choices=['false', 'true']),
+        DeclareLaunchArgument('rviz', default_value='true', choices=['false', 'true']),
+        DeclareLaunchArgument('color_topic', default_value='/color/image_raw'),
+        DeclareLaunchArgument('depth_topic', default_value='/depth/image_raw'),
+        DeclareLaunchArgument('require_stationary', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('record_directory', default_value=str(Path.home() / 'agv_scan_tasks')),
         DeclareLaunchArgument('enable_visualization', default_value='false', choices=['false', 'true']),
         OpaqueFunction(function=setup),
     ])
