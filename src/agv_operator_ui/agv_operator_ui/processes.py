@@ -1,4 +1,5 @@
 """Own local launches and leave externally started devices attached."""
+from ipaddress import IPv4Address
 from pathlib import Path
 import time
 
@@ -59,18 +60,28 @@ class Processes(QObject):
             process.terminate()
 
 
+def ipv4_address(value, device, *, allow_auto=False):
+    value = value.strip()
+    if allow_auto and value in ('', 'auto'):
+        return 'auto'
+    if not value:
+        raise ValueError(f'请填写{device} IP')
+    try:
+        return str(IPv4Address(value))
+    except ValueError:
+        raise ValueError(f'{device} IP 格式无效，请输入 IPv4 地址（例如 192.168.1.10）') from None
+
+
 def launch_command(device, config):
     if device == '相机':
         return ['ros2', 'launch', 'camera', 'camera_with_tf.launch.py']
     if device == '机械臂':
-        if not config['arm_ip']:
-            raise ValueError('请在连接配置中填写机械臂地址')
+        address = ipv4_address(config['arm_ip'], '机械臂')
+        local = ipv4_address(config['arm_local_ip'], '本机网卡', allow_auto=True)
         return ['ros2', 'launch', 'handeye_calibration', 'arm2_manual_hardware.launch.py',
-                'robot_ip:=' + config['arm_ip'], 'local_ip:=' + config['arm_local_ip']]
+                'robot_ip:=' + address, 'local_ip:=' + local]
     if device == 'AGV':
-        if not config['agv_ip']:
-            raise ValueError('请在连接配置中填写 AGV 地址')
-        args = ['connection:=' + config['agv_ip']]
+        args = ['connection:=' + ipv4_address(config['agv_ip'], 'AGV')]
         if config['agv_manual_profile']:
             return ['ros2', 'launch', 'agv_operator_ui', 'manual_agv.launch.py', *args,
                     'profile:=' + config['agv_manual_profile'],

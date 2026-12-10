@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
 import yaml
 
 from .navigation_view import NavigationPage
+from .processes import ipv4_address
 from .scan_planning import MOTION, ScanPlanningPage
 
 ODOMETRY = '任务里程计'
@@ -30,13 +31,15 @@ PROFILE_FILES = ('map', 'params_file', 'commissioning_file', 'guard_params', 'li
                  'odom_params', 'localization_params', 'lidar_mounts_file')
 
 
-def launch_commands(filename):
+def launch_commands(filename, agv_ip=''):
     source = Path(filename).expanduser().resolve()
     data = yaml.safe_load(source.read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or set(data) != {'connection', *PROFILE_FILES}:
-        raise ValueError('现场 YAML 需要 connection 和 ' + '、'.join(PROFILE_FILES))
-    if not isinstance(data['connection'], str) or not data['connection'].strip():
-        raise ValueError('现场 YAML 的 connection 需要 AGV 地址')
+    if not isinstance(data, dict) or set(data) - {'connection'} != set(PROFILE_FILES):
+        raise ValueError('现场 YAML 需要 ' + '、'.join(PROFILE_FILES))
+    address = agv_ip or data.get('connection', '')
+    if not isinstance(address, str):
+        raise ValueError('现场 YAML 的 connection 需要 IPv4 地址')
+    data['connection'] = ipv4_address(address, 'AGV')
     for key in PROFILE_FILES:
         value = data[key]
         if not isinstance(value, str) or not value.strip():
@@ -86,7 +89,7 @@ class ScanTask:
             except OSError as error:
                 self.log(f'[到站扫描] 写入任务记录失败：{error}')
 
-    def start(self, profile, snapshot, config, arm_ip, local_ip):
+    def start(self, profile, snapshot, config, arm_ip, local_ip, agv_ip=''):
         if self.active:
             return
         try:
@@ -96,9 +99,9 @@ class ScanTask:
                 raise ValueError('请等待 ROS 图就绪')
             if occupied := CONFLICTS.intersection(snapshot['task_graph']):
                 raise ValueError('请先结束已有链路：' + '、'.join(sorted(occupied)))
-            if not arm_ip:
-                raise ValueError('请在连接页填写机械臂 IP')
-            self.odometry, self.navigation, map_file = launch_commands(profile)
+            arm_ip = ipv4_address(arm_ip, '机械臂')
+            local_ip = ipv4_address(local_ip, '本机网卡', allow_auto=True)
+            self.odometry, self.navigation, map_file = launch_commands(profile, agv_ip)
             root = Path(config['scan_history_directory']).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             directory = Path(mkdtemp(prefix='task-' + datetime.now().strftime('%Y%m%d-%H%M%S-'),

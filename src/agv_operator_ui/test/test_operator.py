@@ -213,6 +213,30 @@ def test_window_launches_only_checked_devices_and_continues_on_failure(ros, qt, 
         assert wait_until(lambda: window.close_complete, qt.processEvents)
 
 
+def test_network_fields_connect_devices_individually(ros, qt, monkeypatch):
+    window = OperatorWindow(config(), enable_rendering=False)
+    window.show_page('连接与日志')
+    window.show()
+    launched = []
+    monkeypatch.setattr(window.processes, 'start', lambda device, command: launched.append((device, command)))
+    try:
+        assert wait_until(window.start_buttons['机械臂'].isEnabled, qt.processEvents)
+        window.fields['arm_ip'].setText('192.168.300.2')
+        window.start_buttons['机械臂'].click()
+        assert not launched
+        assert wait_until(lambda: '格式无效' in window.connection_states['机械臂'].text(), qt.processEvents)
+        window.fields['arm_ip'].setText('192.0.2.3')
+        window.fields['arm_ip'].returnPressed.emit()
+        window.fields['agv_ip'].setText('192.0.2.4')
+        window.start_buttons['AGV'].click()
+        assert [device for device, _ in launched] == ['机械臂', 'AGV']
+        assert 'robot_ip:=192.0.2.3' in launched[0][1]
+        assert 'connection:=192.0.2.4' in launched[1][1]
+    finally:
+        window.close()
+        assert wait_until(lambda: window.close_complete, qt.processEvents)
+
+
 def test_global_logs_stay_visible_and_record_when_collapsed(ros, qt):
     window = OperatorWindow(config(), enable_rendering=False)
     window.show()

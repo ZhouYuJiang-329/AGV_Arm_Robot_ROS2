@@ -9,7 +9,7 @@ from std_msgs.msg import String
 from builtin_interfaces.msg import Time
 import yaml
 
-from agv_operator_ui.workcell import NAVIGATION, ODOMETRY, SCANNER, PROFILE_FILES, ScanTask
+from agv_operator_ui.workcell import NAVIGATION, ODOMETRY, SCANNER, PROFILE_FILES, ScanTask, launch_commands
 
 
 class Processes:
@@ -30,14 +30,18 @@ def test_task_requires_arrival_stop_and_nav_shutdown(tmp_path):
         (tmp_path / filename).touch()
     path = tmp_path / 'site.yaml'
     path.write_text(yaml.safe_dump(dict(profile, connection='192.0.2.1')))
+    assert 'connection:=192.0.2.1' in launch_commands(path)[0]
+    assert 'connection:=192.0.2.4' in launch_commands(path, '192.0.2.4')[1]
+    path.write_text(yaml.safe_dump(profile))
     processes = Processes()
     commands = []
     task = ScanTask(processes, lambda *request: commands.append(request), lambda _: None)
     snapshot = {'task_graph': {'agv_operator_ui'}, 'navigation_ui': {'finish_sequence': 7}}
     task.start(str(path), snapshot, dict(use_sim_time=False, scan_history_directory=str(tmp_path),
-               startup_timeout=25., color_topic='/rgb', depth_topic='/depth'), '192.0.2.2', 'auto')
+               startup_timeout=25., color_topic='/rgb', depth_topic='/depth'), '192.0.2.2', 'auto', '192.0.2.4')
     assert task.phase == 'starting_odometry'
     assert set(processes.running) == {ODOMETRY}
+    assert 'connection:=192.0.2.4' in processes.running[ODOMETRY]
     snapshot['task_graph'].add('seer_odometry')
     snapshot['odom'] = (0., 0., 0.)
     task.update(snapshot)

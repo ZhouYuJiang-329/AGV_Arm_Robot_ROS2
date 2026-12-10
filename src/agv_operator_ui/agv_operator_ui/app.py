@@ -65,6 +65,7 @@ class OperatorWindow(QMainWindow):
         self.snap = {}
         self.last_errors = {}
         self.logged_status = {}
+        self.connection_targets = {}
         self.arm_route = False
         self.setWindowTitle('AGV 上位机')
         self.resize(1380, 880)
@@ -316,26 +317,43 @@ class OperatorWindow(QMainWindow):
         page = QWidget()
         columns = QHBoxLayout(page)
         columns.setContentsMargins(0, 0, 0, 0)
-        settings, layout = panel('连接参数')
+        settings, layout = panel('设备网络连接')
         columns.addWidget(settings, 1)
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         layout.addLayout(form)
         self.fields = {}
-        for key, label in (
-            ('arm_ip', '机械臂 IP'), ('arm_local_ip', '机械臂本机 IP'),
+        self.start_buttons = {}
+        self.connection_states = {}
+        network_devices = {'arm_ip': '机械臂', 'agv_ip': 'AGV'}
+        placeholders = {'arm_ip': '例如 192.168.1.10', 'agv_ip': '例如 192.168.1.20',
+                        'arm_local_ip': 'auto 或本机网卡 IPv4'}
+        for key, title in (
+            ('arm_ip', '机械臂 IP'), ('arm_local_ip', '本机网卡 IP'),
             ('agv_ip', 'AGV IP'), ('agv_odometry_params', 'AGV 里程计配置'),
             ('agv_lidar_mounts', '双雷达安装配置'), ('agv_manual_profile', 'AGV 手动守卫配置'),
         ):
             field = QLineEdit(self.config[key])
+            field.setPlaceholderText(placeholders.get(key, ''))
             self.fields[key] = field
-            form.addRow(label, field)
+            if device := network_devices.get(key):
+                row = QHBoxLayout()
+                row.addWidget(field, 1)
+                connect = button(f'连接{device}', lambda checked=False, name=device: self.start_device(name), row)
+                connect.setEnabled(False)
+                self.start_buttons[device] = connect
+                field.returnPressed.connect(connect.click)
+                form.addRow(title, row)
+                state = label('未连接', 'hint')
+                state.setWordWrap(True)
+                self.connection_states[device] = state
+                form.addRow('', state)
+            else:
+                form.addRow(title, field)
         layout.addStretch(1)
         startup, startup_layout = panel('设备启动')
         columns.addWidget(startup, 1)
-        self.start_buttons = {}
-        self.connection_states = {}
         self.device_selection = {}
         for device in DEVICES:
             row = QHBoxLayout()
@@ -343,10 +361,12 @@ class OperatorWindow(QMainWindow):
             selection.toggled.connect(self.update_selection)
             self.device_selection[device] = selection
             row.addWidget(selection)
-            self.start_buttons[device] = button(
-                '启动 / 重试', lambda checked=False, name=device: self.start_device(name), row)
-            self.connection_states[device] = QLabel()
-            row.addWidget(self.connection_states[device], 1)
+            if device == '相机':
+                self.start_buttons[device] = button('启动相机', lambda: self.start_device('相机'), row)
+                self.connection_states[device] = QLabel()
+                row.addWidget(self.connection_states[device], 1)
+            else:
+                row.addStretch(1)
             startup_layout.addLayout(row)
         self.start_selected = button('启动所选', self.start_selected_devices, startup_layout)
         self.start_selected.setProperty('primary', True)
@@ -477,6 +497,10 @@ class OperatorWindow(QMainWindow):
             self.write_log(f'[{device}] {error}')
             return
         self.processes.start(device, command)
+        if device in {'机械臂', 'AGV'}:
+            key = 'arm_ip' if device == '机械臂' else 'agv_ip'
+            self.connection_targets[device] = config[key]
+            self.write_log(f'[{device}] 正在连接 {config[key]}')
         self.seen_ready.discard(device)
 
     def start_scan_task(self, profile):
@@ -484,7 +508,8 @@ class OperatorWindow(QMainWindow):
             self.scan_task.message = '请先结束实时标定或当前扫描'
             return
         self.scan_task.start(profile, self.snap, self.config, self.fields['arm_ip'].text().strip(),
-                             self.fields['arm_local_ip'].text().strip())
+                             self.fields['arm_local_ip'].text().strip(),
+                             self.fields['agv_ip'].text().strip())
         if self.scan_task.phase == 'starting_odometry':
             self.submit('scan_command', 'reset')
 
@@ -635,7 +660,8 @@ class OperatorWindow(QMainWindow):
                 self.log_status(device, f'{state} · {detail}' if detail else state)
             self.badges[device].setText(device + ' · ' + state)
             tone(self.badges[device], tones[state])
-            self.connection_states[device].setText(state + (' · ' + detail if detail else ''))
+            address = self.connection_targets.get(device) if device in self.processes.running else None
+            self.connection_states[device].setText(' · '.join(value for value in (state, address, detail) if value))
             self.start_buttons[device].setEnabled(state not in {'就绪', '启动中'} and device not in self.retry)
             if state in {'故障', '数据过期'}:
                 alerts.append(device + state)
