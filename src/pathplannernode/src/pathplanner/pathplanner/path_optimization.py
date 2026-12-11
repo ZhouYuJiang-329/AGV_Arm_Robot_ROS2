@@ -13,13 +13,14 @@ class PathOptimizer:
         """初始化路径优化器"""   
         pass
     
-    def interpolate_scan_points(self, scan_points, points_per_segment=5):
+    def interpolate_scan_points(self, scan_points, points_per_segment=5, *, alternate_points=30):
         """
         路径点插值加密
         
         Args:
             scan_points: 原始路径点 [(x,y), ...]
             points_per_segment: 每段插值点数
+            alternate_points: 从第二段开始每隔一段使用的插值点数
             
         Returns:
             interpolated_points: [(x, y), ...]
@@ -44,7 +45,7 @@ class PathOptimizer:
                 segment_info.append({'orig_idx': i, 'is_original': True, 't': 0.0})
 
             # 确定本段插值数
-            n_insert = points_per_segment if i % 2 == 0 else 30  # 奇数段插 30
+            n_insert = points_per_segment if i % 2 == 0 else alternate_points
 
             # 插中间点
             ts = np.linspace(0, 1, n_insert + 2)[1:-1]  # 排除 0 和 1

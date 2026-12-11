@@ -35,6 +35,7 @@ from .path_optimization import PathOptimizer
 from .local_coordinate import LocalCoordinateCalculator
 from .visualization import PathVisualizer
 from .sam_segmentation import SamSegmenter, select_interactive_mask
+from .scan_settings import ScanSettings
 from .utils import preprocess_depth
 from . import AttentionPathOptimizer
 
@@ -118,6 +119,8 @@ class InteractiveSegmentationROS2:
                  model_path=None, image_horizontally_flipped=False, *,
                  sam_device='auto', sam_confidence=0.25):
         self.segmenter = SamSegmenter(model_path, device=sam_device, confidence=sam_confidence)
+        self.interpolation_points = ScanSettings.interpolation_points
+        self.alternate_interpolation_points = ScanSettings.alternate_interpolation_points
         self.click_point = None
         self.current_mask = None
         self.mask_quality_report = None
@@ -324,9 +327,10 @@ class InteractiveSegmentationROS2:
             )
 
         # 6.插值
-        print(f"---6正在插值路径点,两两点插值间隔: {default_InterPoins}---")
+        print(f"---6正在插值路径点：{self.interpolation_points}/{self.alternate_interpolation_points} 点---")
         self.scan_points, segment_info = self.path_optimizer.interpolate_scan_points(
-            self.scan_points, points_per_segment=default_InterPoins
+            self.scan_points, points_per_segment=self.interpolation_points,
+            alternate_points=self.alternate_interpolation_points,
         )
         print(f"---✅插值完成，插值后路径点数: {len(self.scan_points)}---")
 

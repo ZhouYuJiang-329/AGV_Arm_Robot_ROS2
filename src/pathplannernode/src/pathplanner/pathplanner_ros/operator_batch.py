@@ -1,6 +1,7 @@
 """ROS bridge for the operator UI, reusing the existing RGB-D batch planner."""
 import base64
 from collections import deque
+from dataclasses import asdict
 import json
 import math
 import re
@@ -53,6 +54,9 @@ class OperatorBatch:
         self.prepared = None
         self.record = None
         self.last_results = []
+        self.mask_cache = {}
+        self.frame_settings = None
+        self.plan_settings = None
         self.repairable_failure = None
         self.scan_gap = None
         self.completed = set()
@@ -124,6 +128,20 @@ class OperatorBatch:
             owner, operation = request['owner'], request['op']
             if not isinstance(owner, str) or not owner or len(owner) > 64:
                 return
+            if operation == 'preview':
+                revision = request['revision']
+                if type(revision) is not int or revision < 1:
+                    raise ValueError('无效的掩码预览版本')
+                try:
+                    if self.processing or self.route_stamp is not None:
+                        raise ValueError('规划或机械臂执行仍在进行')
+                    if owner != self.owner or self.frame is None:
+                        raise ValueError('冻结帧已失效，请重新冻结 RGB-D')
+                    self.start_mask_preview(owner, revision, request['objects'],
+                                            self.request_settings(request))
+                except (ValueError, KeyError, TypeError, RuntimeError) as error:
+                    self.publish(owner, 'mask_preview', str(error), revision=revision)
+                return
             if self.processing or self.route_stamp is not None:
                 self.publish(owner, 'blocked', '规划或机械臂执行仍在进行')
                 return
@@ -132,7 +150,8 @@ class OperatorBatch:
             elif owner != self.owner or self.frame is None:
                 raise ValueError('冻结帧已失效，请重新冻结 RGB-D')
             elif operation == 'plan':
-                self.start_plan(owner, request.get('objects', request.get('points')))
+                self.start_plan(owner, request.get('objects', request.get('points')),
+                                self.request_settings(request))
             elif operation == 'execute':
                 self.execute(owner)
             elif operation == 'invalidate':
@@ -145,6 +164,7 @@ class OperatorBatch:
             elif operation == 'reset':
                 self.clear_markers(self.frame[2])
                 self.owner = self.frame = self.transform = self.prepared = self.record = None
+                self.mask_cache.clear()
             else:
                 raise ValueError(f'未知批量规划操作：{operation}')
         except (KeyError, TypeError, ValueError, RuntimeError, OSError) as error:
@@ -178,17 +198,22 @@ class OperatorBatch:
         self.freeze_timer = None
         try:
             directory = self.node.get_parameter('operator_record_directory').value
+            settings = self.node.scan_settings()
             record = ScanArchive(directory, frame, transform)
             self.owner, self.frame, self.transform = owner, frame, transform
             self.record = record
             self.prepared = None
             self.last_results = []
+            self.mask_cache.clear()
+            self.frame_settings = settings
+            self.plan_settings = None
             self.repairable_failure = self.scan_gap = None
             self.completed.clear()
             self.can_resume = False
             self.clear_markers(stamp)
             self.publish(owner, 'frozen', '已冻结 RGB-D，按执行顺序点击各物体',
-                         image=self.preview(color), record_dir=str(record.directory), completed=[])
+                         image=self.preview(color), record_dir=str(record.directory), completed=[],
+                         scan_settings_defaults=asdict(settings))
         except (ValueError, RuntimeError, OSError, cv2.error) as error:
             self.publish(owner, 'error', str(error))
         finally:
@@ -200,7 +225,7 @@ class OperatorBatch:
         if self.node.batch_execute:
             self.node.execution_preview_pub.publish(report_markers([]))
 
-    def start_plan(self, owner, prompts):
+    def validate_objects(self, prompts):
         if not isinstance(prompts, list) or not 1 <= len(prompts) <= MAX_OBJECTS:
             raise ValueError(f'请选择 1 至 {MAX_OBJECTS} 个物体')
         objects = []
@@ -217,7 +242,82 @@ class OperatorBatch:
                 raise ValueError('不同物体不能使用同一个起始正点')
             seeds.add(seed)
             objects.append((points, labels))
+        return objects
+
+    def request_settings(self, request):
+        if 'settings' not in request:
+            return self.frame_settings
+        try:
+            return self.frame_settings.override(request['settings'])
+        except TypeError as error:
+            raise ValueError(f'无效的规划设置：{error}') from error
+
+    def start_mask_preview(self, owner, revision, prompts, settings):
+        objects = self.validate_objects(prompts)
+        self.prepared = self.repairable_failure = None
+        self.processing = True
+        try:
+            threading.Thread(target=self.mask_preview, args=(owner, revision, objects, settings),
+                             daemon=True).start()
+        except RuntimeError:
+            self.processing = False
+            raise
+
+    def mask_preview(self, owner, revision, objects, settings):
+        fields = {}
+        try:
+            _, annotated, selected = self.segment_objects(objects, settings)
+            fields['image'] = self.preview(annotated)
+            fields['objects'] = [dict(id=obj.object_id, error=error) for obj, error in selected]
+            valid = sum(error is None for _, error in selected)
+            message = f'掩码预览 {valid}/{len(objects)} · 可调整正负点，或生成轨迹'
+        except Exception as error:
+            message = f'掩码预览失败：{error}'
+        finally:
+            self.processing = False
+        self.publish(owner, 'mask_preview', message, revision=revision, **fields)
+
+    def segment_objects(self, objects, settings):
+        node = self.node
+        color, depth, _ = self.frame
+        node.configure_planner(settings)
+        planner = node.planner
+        planner.original_image = color
+        planner.set_depth(depth)
+        mask_key = settings.mask_key()
+        annotated = color.copy()
+        accepted_masks, selected, cache = [], [], {}
+        for index, (points, labels) in enumerate(objects, 1):
+            if not rclpy.ok(context=node.context):
+                raise RuntimeError('规划节点正在关闭')
+            try:
+                key = (mask_key, tuple(map(tuple, points)), tuple(labels))
+                if key in self.mask_cache:
+                    mask, quality = self.mask_cache[key]
+                else:
+                    mask = planner.perform_segmentation(points, labels)
+                    quality = planner.mask_quality_report
+                cache[key] = mask, quality
+                pixels = mask > .5
+                count = np.count_nonzero(pixels)
+                if not count:
+                    raise ValueError('分割掩码为空')
+                if any(np.count_nonzero(pixels & other) / min(count, other_count) > .8
+                       for other, other_count in accepted_masks):
+                    raise ValueError('与前面选择的物体掩码重叠，请检查选点')
+                accepted_masks.append((pixels, count))
+                color_bgr = np.asarray(object_color(index))
+                annotated[pixels] = annotated[pixels] * .65 + color_bgr * .35
+                selected.append((SelectedObject(index, points, labels, None, mask, quality), None))
+            except Exception as error:
+                selected.append((SimpleNamespace(object_id=index), str(error)))
+        self.mask_cache = cache
+        return planner, annotated, selected
+
+    def start_plan(self, owner, prompts, settings):
+        objects = self.validate_objects(prompts)
         self.prepared = None
+        self.plan_settings = settings
         self.repairable_failure = self.scan_gap = None
         self.completed.clear()
         self.can_resume = False
@@ -234,48 +334,32 @@ class OperatorBatch:
     def plan(self, owner, objects):
         try:
             node = self.node
-            color, depth, stamp = self.frame
-            node.configure_planner()
-            planner = node.planner
-            planner.original_image = color
-            planner.set_depth(depth)
+            _, _, stamp = self.frame
+            planner, annotated, selected_objects = self.segment_objects(objects, self.plan_settings)
             header = Header(stamp=stamp, frame_id=BASE_LINK if self.transform else 'camera_color_frame')
-            annotated = color.copy()
-            results, summary, masks = [], [], []
-            for index, (points, labels) in enumerate(objects, 1):
+            results, summary = [], []
+            for selected, error in selected_objects:
                 if not rclpy.ok(context=node.context):
                     return
-                poses, error = [], None
-                selected = SimpleNamespace(object_id=index)
-                color_bgr = object_color(index)
-                try:
-                    mask = planner.perform_segmentation(points, labels)
-                    pixels = mask > .5
-                    count = np.count_nonzero(pixels)
-                    if not count:
-                        raise ValueError('分割掩码为空')
-                    if any(np.count_nonzero(pixels & other) / min(count, other_count) > .8
-                           for other, other_count in masks):
-                        raise ValueError('与前面选择的物体掩码重叠，请检查选点')
-                    masks.append((pixels, count))
-                    selected = SelectedObject(index, points, labels, None, mask,
-                                              planner.mask_quality_report)
-                    annotated[pixels] = (annotated[pixels] * .65 + np.asarray(color_bgr) * .35)
-                    planner.plan_selected_mask(mask, save_artifacts=False)
-                    path = planner.local_frames_to_scan_points()
-                    if not path or not np.isfinite(path).all():
-                        raise ValueError('未生成有效位姿')
-                    poses = [node.batch_pose(pose, self.transform) for pose in path]
-                    if planner.scan_points:
-                        cv2.polylines(annotated, [np.asarray(planner.scan_points, dtype=np.int32)],
-                                      False, color_bgr, 1, cv2.LINE_AA)
-                except Exception as exc:
-                    error = str(exc)
+                poses = []
+                if error is None:
+                    try:
+                        planner.plan_selected_mask(selected.mask, save_artifacts=False)
+                        path = planner.local_frames_to_scan_points()
+                        if not path or not np.isfinite(path).all():
+                            raise ValueError('未生成有效位姿')
+                        poses = [node.batch_pose(pose, self.transform) for pose in path]
+                        if planner.scan_points:
+                            cv2.polylines(annotated, [np.asarray(planner.scan_points, dtype=np.int32)],
+                                          False, object_color(selected.object_id), 1, cv2.LINE_AA)
+                    except Exception as exc:
+                        error = str(exc)
                 results.append((selected, poses, error))
-                summary.append(dict(id=index, count=len(poses), error=error))
+                summary.append(dict(id=selected.object_id, count=len(poses), error=error))
             if not rclpy.ok(context=node.context):
                 return
-            self.record.plan(objects, results, annotated, header.frame_id)
+            self.record.plan(objects, results, annotated, header.frame_id,
+                             settings=asdict(self.plan_settings))
             self.last_results = results
             check_execution = node.batch_execute and (
                 not node.operator_shared_arm or self.execution_driver_ready())
@@ -313,7 +397,8 @@ class OperatorBatch:
             try:
                 if self.model is None:
                     self.model = load_model()
-                return (build_batch_markers(header, results, model=self.model),
+                return (build_batch_markers(header, results, model=self.model,
+                                            settings=self.plan_settings),
                         'RViz 紫色线为转场预览，尚未经过执行检查')
             except Exception as error:
                 detail = f'转场预览生成失败：{error}'
@@ -324,7 +409,8 @@ class OperatorBatch:
         if self.model is None:
             self.model = load_model()
         report, message = check_batch_route(self.model, results, initial, allow_single=True,
-                                            obstacle_top_m=obstacle_top, scan_gap=self.scan_gap)
+                                            obstacle_top_m=obstacle_top, scan_gap=self.scan_gap,
+                                            settings=self.plan_settings)
         self.record.checked_route(report, message)
         self.node.execution_preview_pub.publish(report_markers(
             report['objects'], skipped_regions=report.get('skipped_regions', [])))
@@ -358,6 +444,7 @@ class OperatorBatch:
             checked = find_scan_bypass(
                 self.model, self.last_results, initial, self.repairable_failure,
                 keep_running=lambda: rclpy.ok(context=self.node.context),
+                settings=self.plan_settings,
             )
             if not rclpy.ok(context=self.node.context):
                 return

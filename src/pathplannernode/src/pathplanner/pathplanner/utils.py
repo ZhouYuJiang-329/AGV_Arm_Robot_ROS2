@@ -107,6 +107,8 @@ def apply_metric_mask_shrink(safety_margin_mm, mask, depth_map, fx, fy):
     median_depth_mm = float(np.median(valid_depth))
     radius_x = max(1, int(round(float(safety_margin_mm) * float(fx) / median_depth_mm)))
     radius_y = max(1, int(round(float(safety_margin_mm) * float(fy) / median_depth_mm)))
+    if 2 * radius_x + 1 > binary.shape[1] or 2 * radius_y + 1 > binary.shape[0]:
+        raise ValueError("掩码经安全收缩后为空，请减小毫米边距")
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (2 * radius_x + 1, 2 * radius_y + 1)
     )
@@ -209,6 +211,8 @@ def postprocess_segmentation_mask(
         )
         selected = (selected > 0.5).astype(np.uint8)
     elif shrink_px > 0:
+        if shrink_px >= max(height, width):
+            raise ValueError("像素腐蚀半径超出图像尺寸")
         selected = (apply_mask_shrink(int(shrink_px), selected) > 0.5).astype(np.uint8)
     area = int(selected.sum())
     area_ratio = area / float(height * width)

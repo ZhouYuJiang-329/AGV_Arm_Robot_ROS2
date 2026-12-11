@@ -12,13 +12,13 @@ from geometry_msgs.msg import PoseArray
 
 from pathplanner.movl_check import Arm2Kinematics, BASE_LINK, JOINT_NAMES, Limits, Pose, TOOL_LINK, check_objects
 from pathplanner.movl_transition import RouteTarget, build_batch_route, build_transition
+from pathplanner.scan_settings import ScanSettings
 from .movl_publish import pose_message
 
 
 FEEDBACK_TOPIC = '/arm2_manual/joint_states'
 PREVIEW_TOPIC = '/path_planner/batch_execution_preview'
 SHARED_PATH_TOPIC = '/arm2_path/execute_checked'
-TRANSFER_OPTIONS = dict(up=[0., 0., 1.], lift_m=.06, clearance_m=.04)
 
 
 def load_model():
@@ -34,7 +34,8 @@ def joint_positions(message):
     return positions if np.isfinite(positions).all() else None
 
 
-def build_scan_route(model, results, *, allow_single=False, obstacle_top_m=None):
+def build_scan_route(model, results, *, allow_single=False, obstacle_top_m=None,
+                     settings=ScanSettings()):
     objects = []
     for selected, poses, error in results:
         tool_poses = [
@@ -54,20 +55,20 @@ def build_scan_route(model, results, *, allow_single=False, obstacle_top_m=None)
     else:
         route, transfers = build_batch_route(
             objects, model.scan_to_tool.inverse(), obstacle_top_m=obstacle_top_m,
-            **TRANSFER_OPTIONS,
+            **settings.transfer_options(),
         )
     return route, transfers
 
 
 def check_batch_route(model, results, initial, *, allow_single=False, obstacle_top_m=None,
-                      scan_gap=None):
+                      scan_gap=None, settings=ScanSettings()):
     route, transfers = build_scan_route(model, results, allow_single=allow_single,
-                                        obstacle_top_m=obstacle_top_m)
+                                        obstacle_top_m=obstacle_top_m, settings=settings)
     order = [selected.object_id for selected, _, _ in results]
     skipped = []
     if scan_gap is not None and scan_gap['object_id'] in order:
         route, gap = bypass_scan_gap(model, route, scan_gap['from_label'], scan_gap['to_label'],
-                                    obstacle_top_m)
+                                    obstacle_top_m, settings=settings)
         skipped.append(gap)
     return check_route_targets(model, route, order, transfers, initial, skipped)
 
@@ -107,7 +108,7 @@ def repairable_scan_segment(segment, results):
                     for selected, poses, _ in results))
 
 
-def bypass_scan_gap(model, route, from_label, to_label, obstacle_top_m):
+def bypass_scan_gap(model, route, from_label, to_label, obstacle_top_m, *, settings=ScanSettings()):
     left = next(i for i, step in enumerate(route) if step.label == from_label)
     right = next(i for i, step in enumerate(route) if step.label == to_label)
     source, target = route[left], route[right]
@@ -119,7 +120,7 @@ def bypass_scan_gap(model, route, from_label, to_label, obstacle_top_m):
         scene_top = max(scene_top, obstacle_top_m)
     detour, _ = build_transition(
         [(1, [source.pose], None), (2, [target.pose], None)], 1, 2, tool_to_scan,
-        obstacle_top_m=scene_top, **TRANSFER_OPTIONS,
+        obstacle_top_m=scene_top, **settings.transfer_options(),
     )
     bypass = [RouteTarget(step.pose, 'bypass', f'bypass {step.label}') for step in detour[1:-1]]
     bypass.append(RouteTarget(target.pose, 'bypass', target.label))
@@ -134,10 +135,10 @@ def bypass_scan_gap(model, route, from_label, to_label, obstacle_top_m):
     return route[:left + 1] + bypass + route[right + 1:], gap
 
 
-def find_scan_bypass(model, results, initial, failure, *, keep_running):
+def find_scan_bypass(model, results, initial, failure, *, keep_running, settings=ScanSettings()):
     if not repairable_scan_segment(failure, results):
         raise ValueError('失败位置前后没有可保留的扫描段')
-    route, transfers = build_scan_route(model, results, allow_single=True)
+    route, transfers = build_scan_route(model, results, allow_single=True, settings=settings)
     order = [selected.object_id for selected, _, _ in results]
     object_prefix = failure['to_label'].split(':')[0] + ':'
     failed_index = next(i for i, step in enumerate(route) if step.label == failure['to_label'])
@@ -156,7 +157,8 @@ def find_scan_bypass(model, results, initial, failure, *, keep_running):
         candidates.extend((offset + retreat, left, failed_index + offset) for offset in offsets)
 
     def check_candidate(left, right):
-        candidate, gap = bypass_scan_gap(model, route, route[left].label, route[right].label, None)
+        candidate, gap = bypass_scan_gap(model, route, route[left].label, route[right].label, None,
+                                         settings=settings)
         report, message = check_route_targets(model, candidate, order, transfers, initial, [gap])
         if report['objects'][0]['status'] in ('pass', 'warning'):
             return report, message

@@ -5,6 +5,7 @@ ROS2 路径规划节点 - 完整版
 发布 3D 路径点 (PointCloud2)
 """
 import json
+from dataclasses import fields
 from pathlib import Path
 
 import rclpy
@@ -25,7 +26,8 @@ import time
 
 # 导入路径规划模块
 from pathplanner.attention_path_ros2 import InteractiveSegmentationROS2
-from pathplanner.sam_segmentation import select_interactive_mask, validate_prompts
+from pathplanner.sam_segmentation import SamSegmenter, select_interactive_mask, validate_prompts
+from pathplanner.scan_settings import ScanSettings
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import MarkerArray
 
@@ -66,6 +68,10 @@ class PathPlannerROS2Node(Node):
                 ('output_cartesian_path_topic', '/path_planner/cartesian_path'),
                 ('scan_mode', 'Long'),
                 ('spacing', 10),
+                ('interpolation_points', ScanSettings.interpolation_points),
+                ('alternate_interpolation_points', ScanSettings.alternate_interpolation_points),
+                ('transfer_lift_mm', ScanSettings.transfer_lift_mm),
+                ('transfer_clearance_mm', ScanSettings.transfer_clearance_mm),
                 ('shrink_factor', -1),
                 ('mask_safety_margin_mm', 10.0),
                 ('mask_min_area_ratio', 0.0005),
@@ -259,24 +265,37 @@ class PathPlannerROS2Node(Node):
                 return
             time.sleep(0.1)
 
-    def configure_planner(self):
+    def scan_settings(self):
+        return ScanSettings(**{field.name: self.get_parameter(field.name).value
+                              for field in fields(ScanSettings)})
+
+    def configure_planner(self, settings=None):
+        if settings is None:
+            settings = self.scan_settings()
         if self.planner is None:
             self.planner = InteractiveSegmentationROS2(
                 fx=self.get_parameter('fx').value, fy=self.get_parameter('fy').value,
                 cx=self.get_parameter('cx').value, cy=self.get_parameter('cy').value,
                 model_path=self.get_parameter('model_path').value,
-                sam_device=self.get_parameter('sam_device').value,
-                sam_confidence=self.get_parameter('sam_confidence').value,
+                sam_device=settings.sam_device,
+                sam_confidence=settings.sam_confidence,
                 # Keep the projection convention paired with the hand-eye TF.
                 image_horizontally_flipped=False,
             )
-        self.planner.shrink_factor = self.get_parameter('shrink_factor').value
-        self.planner.safety_margin_mm = self.get_parameter('mask_safety_margin_mm').value
-        self.planner.min_mask_area_ratio = self.get_parameter('mask_min_area_ratio').value
-        self.planner.max_mask_area_ratio = self.get_parameter('mask_max_area_ratio').value
-        self.planner.min_depth_valid_ratio = self.get_parameter('mask_min_depth_valid_ratio').value
-        self.planner.path_generator.scan_mode = self.get_parameter('scan_mode').value
-        self.planner.path_generator.spacing = self.get_parameter('spacing').value
+        planner = self.planner
+        segmenter = planner.segmenter
+        if (segmenter.device, segmenter.confidence) != (settings.sam_device, settings.sam_confidence):
+            planner.segmenter = SamSegmenter(segmenter.model_path, device=settings.sam_device,
+                                            confidence=settings.sam_confidence)
+        planner.shrink_factor = settings.shrink_factor
+        planner.safety_margin_mm = settings.mask_safety_margin_mm
+        planner.min_mask_area_ratio = settings.mask_min_area_ratio
+        planner.max_mask_area_ratio = settings.mask_max_area_ratio
+        planner.min_depth_valid_ratio = settings.mask_min_depth_valid_ratio
+        planner.path_generator.scan_mode = settings.scan_mode
+        planner.path_generator.spacing = settings.spacing
+        planner.interpolation_points = settings.interpolation_points
+        planner.alternate_interpolation_points = settings.alternate_interpolation_points
 
     def process_pipeline(self, color, depth, *, points=None, labels=None, bbox=None,
                          interactive=False):
@@ -330,7 +349,8 @@ class PathPlannerROS2Node(Node):
 
     def process_batch(self, initial_frame):
         """Edit and plan a batch while keeping its acquisition frame and transform fixed."""
-        self.configure_planner()
+        settings = self.scan_settings()
+        self.configure_planner(settings)
         prepared_frame = frozen_frame = None
         camera_to_base = None
 
@@ -404,7 +424,7 @@ class PathPlannerROS2Node(Node):
                 self.batch_status += f' | Failed {failures}; see terminal'
             self.get_logger().info(f'批量预览完成: {count}/{len(results)} 个物体，坐标系 {header.frame_id}')
             if self.batch_execute:
-                self.review_and_publish_batch(header, results, frame[0], output)
+                self.review_and_publish_batch(header, results, frame[0], output, settings)
 
     def arm_feedback_callback(self, message):
         positions = joint_positions(message)
@@ -424,7 +444,7 @@ class PathPlannerROS2Node(Node):
             raise ValueError(f'{FEEDBACK_TOPIC} 没有最近一秒的有效关节反馈')
         return feedback[1]
 
-    def review_and_publish_batch(self, header, results, image, output):
+    def review_and_publish_batch(self, header, results, image, output, settings):
         # Clear the preceding execution preview if this batch cannot be prepared.
         self.execution_preview_pub.publish(report_markers([]))
         try:
@@ -433,7 +453,7 @@ class PathPlannerROS2Node(Node):
             initial = self.current_arm_joints()
             if self.execution_model is None:
                 self.execution_model = load_model()
-            report, message = check_batch_route(self.execution_model, results, initial)
+            report, message = check_batch_route(self.execution_model, results, initial, settings=settings)
             groups = report['objects']
             self.execution_preview_pub.publish(report_markers(groups))
             if output is not None:

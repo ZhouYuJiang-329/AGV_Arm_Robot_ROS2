@@ -50,7 +50,7 @@ class ScanArchive:
     def save(self):
         write_json(self.directory / 'scan.json', self.record)
 
-    def plan(self, prompts, results, preview, frame_id):
+    def plan(self, prompts, results, preview, frame_id, *, settings=None):
         plan_name = f"plan-{len(self.record['plans'])+1:03d}"
         path = self.directory / plan_name
         path.mkdir()
@@ -66,7 +66,10 @@ class ScanArchive:
                 write_image(path / mask_name, (selected.mask > .5).astype(np.uint8) * 255)
                 item['mask'] = mask_name
             objects.append(item)
-        write_json(path / 'objects.json', {'frame_id': frame_id, 'points_px': seeds, 'objects': objects})
+        plan = {'frame_id': frame_id, 'points_px': seeds, 'objects': objects}
+        if settings is not None:
+            plan['settings'] = settings
+        write_json(path / 'objects.json', plan)
         self.record['plans'].append({'path': plan_name, 'objects': len(objects)})
         self.record.update(state='planned', preview=f'{plan_name}/preview.jpg')
         self.save()

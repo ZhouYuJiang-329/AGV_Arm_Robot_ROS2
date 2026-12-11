@@ -11,10 +11,11 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from pathplanner.movl_check import Limits, segment_samples
 from pathplanner.sam_segmentation import object_color
+from pathplanner.scan_settings import ScanSettings
 from .batch_execution import build_scan_route
 
 
-def build_batch_markers(header, results, *, model=None):
+def build_batch_markers(header, results, *, model=None, settings=ScanSettings()):
     """Replace the previous preview with one independent route per successful object."""
     # The points are already in their preview frame. Let RViz use the latest TF
     # even when it opens after the frozen image timestamp has aged out of its buffer.
@@ -44,13 +45,13 @@ def build_batch_markers(header, results, *, model=None):
         label.scale.z = 0.026
         markers.append(label)
     if model is not None:
-        markers.extend(transfer_markers(marker_header, model, results))
+        markers.extend(transfer_markers(marker_header, model, results, settings))
     return MarkerArray(markers=markers)
 
 
-def transfer_markers(header, model, results):
+def transfer_markers(header, model, results, settings):
     """Draw the probe TCP during each geometric transfer in selection order."""
-    route, _ = build_scan_route(model, results)
+    route, _ = build_scan_route(model, results, settings=settings)
     tool_to_scan = model.scan_to_tool.inverse()
     limits = Limits()
     color = ColorRGBA(r=0.9, g=0.3, b=1.0, a=1.0)

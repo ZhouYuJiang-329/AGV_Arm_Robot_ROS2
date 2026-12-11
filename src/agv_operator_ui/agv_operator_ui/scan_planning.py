@@ -1,17 +1,20 @@
 """UI and ROS bridge for selecting multiple objects on a frozen RGB frame."""
 import base64
+from dataclasses import asdict
 import json
 import time
 from uuid import uuid4
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import Qt, pyqtSignal
+from pathplanner.scan_settings import ScanSettings
+from PyQt5.QtCore import QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import QComboBox, QMessageBox, QPlainTextEdit, QPushButton, QHBoxLayout, QWidget
 from std_msgs.msg import String
 
 from .images import ImageView
+from .scan_settings_dialog import ScanSettingsDialog
 from .theme import label, panel
 
 COMMAND = '/path_planner/operator/command'
@@ -27,6 +30,7 @@ class ScanPlanningRos:
         self.owner = None
         self.state = {}
         self.pending = None
+        self.queued_preview = None
         self.pending_at = 0.
         self.submitted_at = 0.
 
@@ -35,6 +39,9 @@ class ScanPlanningRos:
         return self.state.get('state') in MOTION
 
     def command(self, operation, *args):
+        if operation == 'preview' and self.pending == 'preview':
+            self.queued_preview = args
+            return
         if self.moving or self.pending is not None:
             return
         if not self.ready():
@@ -53,13 +60,23 @@ class ScanPlanningRos:
         if operation == 'repair' and not self.state.get('repairable'):
             return
         request = dict(owner=self.owner, op=operation)
-        if operation in {'plan', 'recheck', 'repair', 'invalidate'}:
+        if operation in {'plan', 'preview', 'recheck', 'repair', 'invalidate'}:
             self.state['executable'] = False
             self.state['repairable'] = False
         if operation in {'plan', 'invalidate'}:
             self.state['skipped_regions'] = []
         if operation == 'plan':
             request['objects'] = args[0]
+            if len(args) > 1:
+                request['settings'] = args[1]
+        if operation == 'preview':
+            request['revision'], request['objects'] = args[:2]
+            if len(args) > 2:
+                request['settings'] = args[2]
+            self.state['mask_preview_request'] = request['revision']
+            self.pending, self.pending_at = operation, time.monotonic()
+            self.publisher.publish(String(data=json.dumps(request)))
+            return
         if operation == 'invalidate':
             self.publisher.publish(String(data=json.dumps(request)))
             return
@@ -82,14 +99,31 @@ class ScanPlanningRos:
             result = json.loads(msg.data)
             if not self.owner or result.get('owner') != self.owner:
                 return
+            state = result.get('state')
+            if state == 'mask_preview':
+                if (self.pending != 'preview'
+                        or result.get('revision') != self.state.get('mask_preview_request')):
+                    return
             if 'image' in result:
                 pixels = np.frombuffer(base64.b64decode(result['image'], validate=True), np.uint8)
                 image = cv2.imdecode(pixels, cv2.IMREAD_COLOR)
                 result['image'] = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            self.state.update(result)
-            state = result.get('state')
-            if state != 'planning':
+            if state == 'mask_preview':
+                self.state.update(mask_preview_revision=result['revision'],
+                                  mask_preview_image=result.get('image'),
+                                  mask_preview_message=result['message'],
+                                  mask_preview_objects=result.get('objects', []))
                 self.pending = None
+                if self.queued_preview is not None:
+                    preview, self.queued_preview = self.queued_preview, None
+                    self.command('preview', *preview)
+                return
+            self.state.update(result)
+            if state == 'frozen':
+                self.state['frozen_image'] = result.get('image')
+            if state != 'planning' and (self.pending != 'preview' or state == 'error'):
+                self.pending = None
+                self.queued_preview = None
             if state in {'submitted', 'executing', 'completed', 'failed'}:
                 self.state['executable'] = False
             if state == 'submitted':
@@ -106,10 +140,12 @@ class ScanPlanningRos:
         if self.pending and time.monotonic() - self.pending_at > 5:
             if self.pending == 'execute':
                 self.state['message'] = '驱动确认超时，请现场核对状态，执行请求不会自动重发'
-            elif self.pending not in {'plan', 'recheck', 'repair'} or not self.ready():
+            elif self.pending not in {'plan', 'preview', 'recheck', 'repair'} or not self.ready():
                 self.pending = None
+                self.queued_preview = None
                 self.state.update(state='error', message='规划后端未响应，请核对连接')
-        return dict(self.state, ready=self.ready(), pending=self.pending is not None)
+        return dict(self.state, ready=self.ready(), pending=self.pending is not None,
+                    preview_pending=self.pending == 'preview')
 
 
 class SelectionImage(ImageView):
@@ -164,6 +200,12 @@ class ScanPlanningPage(QWidget):
         self.edits = []
         self.dirty = False
         self.planning_image = None
+        self.scan_settings = None
+        self.mask_revision = 0
+        self.mask_timer = QTimer(self)
+        self.mask_timer.setSingleShot(True)
+        self.mask_timer.setInterval(160)
+        self.mask_timer.timeout.connect(self.request_mask_preview)
         self.live = None
         self.waiting = False
         layout = QHBoxLayout(self)
@@ -205,6 +247,7 @@ class ScanPlanningPage(QWidget):
             self.stop_backend = button('停止规划后端', stop_backend)
             self.stop_backend.setEnabled(False)
         self.freeze = button('冻结 RGB-D', self.freeze_frame)
+        self.settings_button = button('规划设置', self.edit_scan_settings)
         selection_tools = QHBoxLayout()
         controls.addLayout(selection_tools)
         self.undo = button('撤销末点', self.undo_point, selection_tools)
@@ -227,6 +270,8 @@ class ScanPlanningPage(QWidget):
         self.refresh({}, None)
 
     def reset_points(self):
+        self.mask_timer.stop()
+        self.mask_revision += 1
         self.objects.clear()
         self.edits.clear()
         self.selected_object.clear()
@@ -259,10 +304,32 @@ class ScanPlanningPage(QWidget):
     def plan_objects(self):
         self.waiting = True
         self.planning_image = self.state.get('image')
-        prompts = [{'points': [(x, y) for x, y, _ in points],
-                    'labels': [mark for _, _, mark in points]} for points in self.objects]
-        self.submit('scan_command', 'plan', prompts)
+        self.submit('scan_command', 'plan', self.object_prompts(), asdict(self.current_scan_settings()))
         self.refresh(self.state, self.live)
+
+    def current_scan_settings(self):
+        return self.scan_settings or ScanSettings().override(self.state.get('scan_settings_defaults', {}))
+
+    def edit_scan_settings(self):
+        defaults = ScanSettings().override(self.state.get('scan_settings_defaults', {}))
+        current = self.current_scan_settings()
+        dialog = ScanSettingsDialog(current, defaults, self)
+        if dialog.exec_() != ScanSettingsDialog.Accepted or dialog.settings == current:
+            return
+        self.scan_settings = dialog.settings
+        if self.objects:
+            self.mark_edited()
+        self.refresh(self.state, self.live)
+
+    def object_prompts(self):
+        return [{'points': [(x, y) for x, y, _ in points],
+                 'labels': [mark for _, _, mark in points]} for points in self.objects]
+
+    def request_mask_preview(self):
+        if not self.objects or not self.dirty or not self.state.get('ready'):
+            return
+        self.submit('scan_command', 'preview', self.mask_revision, self.object_prompts(),
+                    asdict(self.current_scan_settings()))
 
     def execute_route(self):
         detail = '请确认工作区已清空，实际工件位置与冻结画面一致，并已检查整批路径。'
@@ -318,6 +385,11 @@ class ScanPlanningPage(QWidget):
             self.submit('scan_command', 'invalidate')
         self.dirty = True
         self.planning_image = None
+        self.mask_revision += 1
+        if self.objects:
+            self.mask_timer.start()
+        else:
+            self.mask_timer.stop()
 
     def refresh(self, state, live):
         if self.state is not state:
@@ -330,21 +402,31 @@ class ScanPlanningPage(QWidget):
             self.planning_image = None
             self.dirty = False
         locked = self.waiting or state.get('pending') or phase in MOTION
-        editable = (ready and frozen is not None and not locked and not state.get('resumable')
+        editable = (ready and frozen is not None and (not locked or state.get('preview_pending'))
+                    and not state.get('resumable')
                     and not state.get('completed') and phase in {'frozen', 'error', 'planned'})
+        preview_ready = state.get('mask_preview_revision') == self.mask_revision
+        show_mask = self.dirty and bool(self.objects) and preview_ready
+        mask_image = state.get('mask_preview_image') if show_mask else None
+        displayed = state.get('frozen_image', frozen) if self.dirty else frozen
+        if mask_image is not None:
+            displayed = mask_image
         self.image.selectable = editable
         self.image.points = ([(index, *point) for index, points in enumerate(self.objects, 1) for point in points]
                              if frozen is not None else [])
-        self.image.display((frozen, None) if frozen is not None else live)
+        self.image.display((displayed, None) if displayed is not None else live)
         self.image.update()
-        self.image_mode.setText('冻结帧' if frozen is not None else '实时画面')
+        self.image_mode.setText('掩码预览' if mask_image is not None
+                                else '冻结帧' if frozen is not None else '实时画面')
         self.start.setEnabled(not ready and not locked)
         self.freeze.setEnabled(ready and not locked)
+        self.settings_button.setEnabled(not locked and not state.get('resumable')
+                                        and not state.get('completed'))
         self.point_mode.setEnabled(editable)
         self.selected_object.setEnabled(editable and bool(self.objects))
         self.undo.setEnabled(editable and bool(self.edits))
         self.clear.setEnabled(not locked and frozen is not None)
-        self.plan.setEnabled(editable and bool(self.objects))
+        self.plan.setEnabled(editable and not locked and bool(self.objects) and preview_ready)
         self.repair.setVisible(bool(state.get('repairable')))
         self.repair.setEnabled(ready and not locked and not self.dirty and bool(state.get('repairable')))
         self.execute.setEnabled(ready and not locked and not self.dirty and bool(state.get('executable')))
@@ -352,20 +434,25 @@ class ScanPlanningPage(QWidget):
         self.recheck.setEnabled(ready and not locked)
         message = state.get('message') or ('冻结画面后，按执行顺序点击多个物体。' if ready
                                           else '等待路径规划后端')
-        if self.dirty and phase == 'planned':
-            message = '提示点已更新，请重新分割并生成轨迹'
+        if self.dirty and self.objects and phase in {'frozen', 'planned'}:
+            message = state['mask_preview_message'] if show_mask else '正在生成掩码预览…'
         elif skipped := self.skipped_description():
             message += f' · {skipped}'
         self.info.setText(message + (f' · 已选择 {len(self.objects)} 个物体' if self.objects else ''))
         completed = state.get('completed', [])
         current = state.get('current_object')
         partial = {region['object_id'] for region in state.get('skipped_regions', [])}
-        results = '\n'.join(
-            f"#{entry['id']}  " + ('已完成保留段' if entry['id'] in completed and entry['id'] in partial else
-                                  '已完成' if entry['id'] in completed else
-                                  '执行中' if entry['id'] == current and phase == 'executing' else
-                                  '未完成，待重查' if entry['id'] == current and phase == 'failed' else
-                                  entry['error'] or f"{entry['count']} 个轨迹位姿")
-            for entry in state.get('objects', []))
+        if self.dirty and phase in {'frozen', 'planned'}:
+            entries = state.get('mask_preview_objects', []) if show_mask else []
+            results = '\n'.join(f"#{entry['id']}  {entry['error'] or '掩码已生成'}" for entry in entries)
+        else:
+            results = '\n'.join(
+                f"#{entry['id']}  " + (
+                    '已完成保留段' if entry['id'] in completed and entry['id'] in partial else
+                    '已完成' if entry['id'] in completed else
+                    '执行中' if entry['id'] == current and phase == 'executing' else
+                    '未完成，待重查' if entry['id'] == current and phase == 'failed' else
+                    entry['error'] or f"{entry['count']} 个轨迹位姿")
+                for entry in state.get('objects', []))
         if self.results.toPlainText() != results:
             self.results.setPlainText(results)
