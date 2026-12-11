@@ -32,6 +32,8 @@ def test_task_requires_arrival_stop_and_nav_shutdown(tmp_path):
     path.write_text(yaml.safe_dump(dict(profile, connection='192.0.2.1')))
     assert 'connection:=192.0.2.1' in launch_commands(path)[0]
     assert 'connection:=192.0.2.4' in launch_commands(path, '192.0.2.4')[1]
+    assert 'connection:=192.0.2.1' in launch_commands(
+        path, '192.168.1.109', prefer_entered_agv_ip=False)[1]
     path.write_text(yaml.safe_dump(profile))
     processes = Processes()
     commands = []

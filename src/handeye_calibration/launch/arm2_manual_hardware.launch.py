@@ -20,6 +20,7 @@ def hardware_actions(context):
                   'enable_back_lidar_tf': 'false'})
     hardware = document.getElementsByTagName('hardware')[0]
     parameters = {'manual_start_unpowered': 'true',
+                  'enable_shared_scan': LaunchConfiguration('enable_shared_scan', default='false').perform(context),
                   'local_ip': LaunchConfiguration('local_ip').perform(context) or 'auto'}
     robot_ip = LaunchConfiguration('robot_ip').perform(context)
     if robot_ip:
@@ -46,5 +47,6 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('robot_ip', default_value=''),
         DeclareLaunchArgument('local_ip', default_value='auto'),
+        DeclareLaunchArgument('enable_shared_scan', default_value='false', choices=['false', 'true']),
         OpaqueFunction(function=hardware_actions),
     ])

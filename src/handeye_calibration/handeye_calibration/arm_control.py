@@ -12,7 +12,7 @@ from geometry_msgs.msg import PoseStamped
 from scipy.spatial.transform import Rotation
 from std_msgs.msg import Empty, Int32
 from std_srvs.srv import SetBool
-from arm_manual_interfaces.srv import JogJoint, JogCartesian
+from arm_manual_interfaces.srv import JogJoint, JogCartesian, MoveTarget
 
 JOINTS = [f'arm2_joint{i}' for i in range(1, 7)]
 
@@ -69,6 +69,7 @@ class ArmControl:
         self.enable_client = node.create_client(SetBool, prefix + '/enable')
         self.jog_client = node.create_client(JogJoint, prefix + '/jog')
         self.cartesian_client = node.create_client(JogCartesian, prefix + '/cartesian')
+        self.target_client = node.create_client(MoveTarget, prefix + '/move_target')
         self.pose = None
         self.pose_stamp_ns = 0
         self._pose_at = 0.0
@@ -93,6 +94,7 @@ class ArmControl:
         self.last_error = ''
         self._heartbeat_at = 0.0
         self._motion_at = 0.0
+        self._motion_timeout = 30.0
         self._release_retry_at = 0.0
         self._unexpected_motion_at = None
         self._idle_reference = None
@@ -189,6 +191,25 @@ class ArmControl:
         self.phase = '步进指令等待确认'
         self._motion_at = time.monotonic()
 
+    def move_target(self, cartesian, target, speed):
+        if not self.enabled or not self.owned or not self.stationary():
+            raise ValueError('请先使能手动控制并等待机械臂停稳')
+        if cartesian and not self.pose_fresh():
+            raise ValueError('缺少有效的 SDK TCP 反馈')
+        values = np.asarray(target, dtype=float)
+        if values.shape != (6,) or not np.isfinite(values).all() or not 0.01 <= speed <= 1.0:
+            raise ValueError('需要六个有限目标值及 1% 至 100% 的速度倍率')
+        if not cartesian and np.max(np.abs(values)) > 3.0:
+            raise ValueError('关节目标超出工程 arm2 限位')
+        if not self.target_client.service_is_ready():
+            raise ValueError('绝对目标服务不可用，请使用新版驱动')
+        operation = 'target_tcp' if cartesian else 'target_joint'
+        request = MoveTarget.Request(cartesian=cartesian, target=values.tolist(), speed_scale=float(speed))
+        self.pending[operation] = (self.target_client.call_async(request), time.monotonic())
+        self.feedback.reset()
+        self.phase = '绝对目标等待驱动确认'
+        self._motion_at = time.monotonic()
+
     def stop(self):
         self.enabled = False
         if not self.owned and not self.busy:
@@ -238,17 +259,20 @@ class ArmControl:
                         self.enabled = False
                     elif not self.enabled:
                         self.stop()  # An enable acknowledgement may arrive after Stop.
-                elif operation in ('jog', 'cartesian'):
+                elif operation in ('jog', 'cartesian', 'target_joint', 'target_tcp'):
                     if response.success and self.enabled:
-                        target = np.asarray(response.target_positions if operation == 'jog'
-                                            else response.target_pose, dtype=float)
+                        absolute = operation.startswith('target_')
+                        values = (response.target if absolute else response.target_positions
+                                  if operation == 'jog' else response.target_pose)
+                        target = np.asarray(values, dtype=float)
                         if target.shape != (6,) or not np.isfinite(target).all():
                             raise ValueError('驱动返回的目标位置非法')
-                        if operation == 'jog':
+                        if operation in ('jog', 'target_joint'):
                             self.target = target
                         else:
                             self.cartesian_target = target
                         self.phase = '运动中，等待实际反馈到位'
+                        self._motion_timeout = 120.0 if absolute else 30.0
                     elif response.success:
                         self.stop()  # Never replay a late acknowledgement as a new motion.
                     else:
@@ -271,7 +295,7 @@ class ArmControl:
         if self.target is not None and settled:
             if np.max(np.abs(self.feedback.positions-self.target)) < math.radians(0.1):
                 self.target = None
-                self.phase = '步进完成，已停稳'
+                self.phase = '关节目标已到位，已停稳'
         if self.cartesian_target is not None and settled and self.pose_fresh():
             target = self.cartesian_target
             rotation_error = (Rotation.from_euler('xyz', target[3:]).inv()
@@ -279,9 +303,9 @@ class ArmControl:
             if (np.linalg.norm(self.pose[:3]-target[:3]) < 0.0001 and rotation_error < 0.0005
                     and self.pose_stamp_ns >= self.feedback.settled_stamp_ns):
                 self.cartesian_target = None
-                self.phase = '笛卡尔步进完成，已停稳'
+                self.phase = 'TCP 目标已到位，已停稳'
         moving = self.target is not None or self.cartesian_target is not None
-        if moving and (now-self._motion_at > 30 or not self.feedback.fresh(self.now_ns())
+        if moving and (now-self._motion_at > self._motion_timeout or not self.feedback.fresh(self.now_ns())
                        or (self.cartesian_target is not None and not self.pose_fresh())):
             self.stop()
             self.phase = '运动反馈丢失或到位超时，已请求停止'
@@ -343,15 +367,19 @@ class ArmControl:
             message += ' · ' + {0: '已上电', 1: '未上电（勾选使能后上电）',
                                 2: '实体急停', 3: '安全门打开'}.get(power, '电源状态未知')
         sdk_pose_text = 'SDK TCP：等待实际位姿'
+        sdk_pose_display = None
         if self.pose_fresh():
             xyz = self.pose[:3]*1000
             rpy = Rotation.from_quat(self.pose[3:]).as_euler('xyz', degrees=True)
+            sdk_pose_display = [*xyz.tolist(), *rpy.tolist()]
             sdk_pose_text = ('SDK TCP / SDK工件参考系\n'
                 f'XYZ: {xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f} mm\n'
                 f'RPY: {rpy[0]:.2f}, {rpy[1]:.2f}, {rpy[2]:.2f} °')
         return {
             'cartesian_ready': self.pose_fresh() and self.cartesian_client.service_is_ready(),
             'sdk_pose_text': sdk_pose_text,
+            'sdk_pose_display': sdk_pose_display,
+            'target_ready': self.target_client.service_is_ready(),
             'last_error': self.last_error,
             'power_state': power,
             'enabled': self.enabled, 'owned': self.owned, 'busy': self.busy,

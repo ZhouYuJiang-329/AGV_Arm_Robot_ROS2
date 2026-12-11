@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen
-from PyQt5.QtWidgets import QMessageBox, QPlainTextEdit, QPushButton, QHBoxLayout, QWidget
+from PyQt5.QtWidgets import QComboBox, QMessageBox, QPlainTextEdit, QPushButton, QHBoxLayout, QWidget
 from std_msgs.msg import String
 
 from .images import ImageView
@@ -50,19 +50,28 @@ class ScanPlanningRos:
             return
         if operation == 'execute' and not self.state.get('executable'):
             return
+        if operation == 'repair' and not self.state.get('repairable'):
+            return
         request = dict(owner=self.owner, op=operation)
-        if operation in {'plan', 'recheck'}:
+        if operation in {'plan', 'recheck', 'repair', 'invalidate'}:
             self.state['executable'] = False
+            self.state['repairable'] = False
+        if operation in {'plan', 'invalidate'}:
+            self.state['skipped_regions'] = []
         if operation == 'plan':
-            request['points'] = args[0]
+            request['objects'] = args[0]
+        if operation == 'invalidate':
+            self.publisher.publish(String(data=json.dumps(request)))
+            return
         if operation == 'reset':
             self.state = {}
         else:
             self.pending, self.pending_at = operation, time.monotonic()
             self.state['state'] = {'freeze': 'freezing', 'plan': 'planning', 'recheck': 'planning',
-                                   'execute': 'submitting'}[operation]
+                                   'repair': 'planning', 'execute': 'submitting'}[operation]
             self.state['message'] = {'freeze': '正在冻结 RGB-D…', 'plan': '正在规划…',
                                      'recheck': '正在检查剩余轨迹…',
+                                     'repair': '正在重规划失败区域…',
                                      'execute': '正在提交执行请求…'}[operation]
         self.publisher.publish(String(data=json.dumps(request)))
         if operation == 'reset':
@@ -97,7 +106,7 @@ class ScanPlanningRos:
         if self.pending and time.monotonic() - self.pending_at > 5:
             if self.pending == 'execute':
                 self.state['message'] = '驱动确认超时，请现场核对状态，执行请求不会自动重发'
-            elif self.pending not in {'plan', 'recheck'} or not self.ready():
+            elif self.pending not in {'plan', 'recheck', 'repair'} or not self.ready():
                 self.pending = None
                 self.state.update(state='error', message='规划后端未响应，请核对连接')
         return dict(self.state, ready=self.ready(), pending=self.pending is not None)
@@ -138,20 +147,23 @@ class SelectionImage(ImageView):
         rows, columns = self.rgb.shape[:2]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        for index, (x, y) in enumerate(self.points, 1):
+        for index, x, y, mark in self.points:
             x, y = left + int((x+.5)*width/columns), top + int((y+.5)*height/rows)
             painter.setPen(QPen(QColor('white'), 2))
-            painter.setBrush(QColor('#1459b5'))
+            painter.setBrush(QColor('#1b7356' if mark else '#a63845'))
             painter.drawEllipse(x-10, y-10, 20, 20)
-            painter.drawText(x-10, y-10, 20, 20, Qt.AlignCenter, str(index))
+            painter.drawText(x-10, y-10, 20, 20, Qt.AlignCenter, f'{"+" if mark else "−"}{index}')
 
 
 class ScanPlanningPage(QWidget):
-    def __init__(self, submit, launch, rviz):
+    def __init__(self, submit, launch, rviz, *, stop_backend=None):
         super().__init__()
         self.submit = submit
         self.state = {}
-        self.points = []
+        self.objects = []
+        self.edits = []
+        self.dirty = False
+        self.planning_image = None
         self.live = None
         self.waiting = False
         layout = QHBoxLayout(self)
@@ -163,6 +175,17 @@ class ScanPlanningPage(QWidget):
         self.image_mode = label('实时画面', 'muted')
         header.addWidget(self.image_mode)
         image_layout.addLayout(header)
+        prompts = QHBoxLayout()
+        prompts.addWidget(label('选点方式', 'muted'))
+        self.point_mode = QComboBox()
+        self.point_mode.addItems(['新物体', '加正点 (+)', '加负点 (−)'])
+        prompts.addWidget(self.point_mode)
+        self.selected_object = QComboBox()
+        self.selected_object.setAccessibleName('要修正的物体')
+        self.selected_object.setMinimumContentsLength(7)
+        prompts.addWidget(self.selected_object)
+        prompts.addStretch(1)
+        image_layout.addLayout(prompts)
         self.image = SelectionImage()
         self.image.selected.connect(self.add_point)
         image_layout.addWidget(self.image, 1)
@@ -177,7 +200,10 @@ class ScanPlanningPage(QWidget):
             target.addWidget(widget)
             return widget
 
-        self.start = button('启动规划预览后端', launch)
+        self.start = button('启动规划后端', launch)
+        if stop_backend is not None:
+            self.stop_backend = button('停止规划后端', stop_backend)
+            self.stop_backend.setEnabled(False)
         self.freeze = button('冻结 RGB-D', self.freeze_frame)
         selection_tools = QHBoxLayout()
         controls.addLayout(selection_tools)
@@ -185,6 +211,7 @@ class ScanPlanningPage(QWidget):
         self.clear = button('回到直播', self.clear_frame, selection_tools)
         self.clear.setToolTip('清空选点并返回实时画面')
         self.plan = button('分割并生成轨迹', self.plan_objects)
+        self.repair = button('重规划失败区域', self.repair_route)
         self.execute = button('确认执行整批', self.execute_route)
         self.recheck = button('重查未完成物体', self.recheck_route)
         self.plan.setProperty('primary', True)
@@ -199,37 +226,67 @@ class ScanPlanningPage(QWidget):
         controls.addWidget(self.results, 1)
         self.refresh({}, None)
 
+    def reset_points(self):
+        self.objects.clear()
+        self.edits.clear()
+        self.selected_object.clear()
+        self.point_mode.setCurrentIndex(0)
+        self.dirty = False
+        self.planning_image = None
+
     def freeze_frame(self):
-        self.points.clear()
+        self.reset_points()
         self.waiting = True
         self.submit('scan_command', 'freeze')
         self.refresh(self.state, self.live)
 
     def undo_point(self):
-        if self.points:
-            self.points.pop()
+        if self.edits:
+            index = self.edits.pop()
+            self.objects[index].pop()
+            if not self.objects[index]:
+                self.objects.pop()
+                self.selected_object.removeItem(index)
+            self.mark_edited()
         self.refresh(self.state, self.live)
 
     def clear_frame(self):
-        self.points.clear()
+        self.reset_points()
         self.waiting = True
         self.submit('scan_command', 'reset')
         self.refresh(self.state, self.live)
 
     def plan_objects(self):
         self.waiting = True
-        self.submit('scan_command', 'plan', list(self.points))
+        self.planning_image = self.state.get('image')
+        prompts = [{'points': [(x, y) for x, y, _ in points],
+                    'labels': [mark for _, _, mark in points]} for points in self.objects]
+        self.submit('scan_command', 'plan', prompts)
         self.refresh(self.state, self.live)
 
     def execute_route(self):
+        detail = '请确认工作区已清空，实际工件位置与冻结画面一致，并已检查整批路径。'
+        skipped = self.skipped_description()
+        if skipped:
+            detail += f'\n{skipped}。请确认可以接受这些区域漏扫。'
         answer = QMessageBox.question(
-            self, '执行机械臂轨迹',
-            '请确认工作区已清空，实际工件位置与冻结画面一致，并已检查整批路径。现在执行？',
+            self, '执行机械臂轨迹', detail + '\n现在执行？',
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer == QMessageBox.Yes and self.state.get('executable') and not self.waiting:
+        if answer == QMessageBox.Yes and self.state.get('executable') and not self.waiting and not self.dirty:
             self.waiting = True
             self.submit('scan_command', 'execute')
             self.refresh(self.state, self.live)
+
+    def skipped_description(self):
+        regions = self.state.get('skipped_regions', [])
+        return '；'.join(
+            f"物体 #{region['object_id']} 跳过第 {region['first_point']}–{region['last_point']} 点"
+            for region in regions)
+
+    def repair_route(self):
+        self.waiting = True
+        self.submit('scan_command', 'repair')
+        self.refresh(self.state, self.live)
 
     def recheck_route(self):
         self.waiting = True
@@ -237,9 +294,30 @@ class ScanPlanningPage(QWidget):
         self.refresh(self.state, self.live)
 
     def add_point(self, x, y):
-        if self.image.selectable and len(self.points) < 20 and (x, y) not in self.points:
-            self.points.append((x, y))
+        if not self.image.selectable:
+            return
+        mode = self.point_mode.currentIndex()
+        if mode == 0:
+            if len(self.objects) >= 20 or any((x, y) == points[0][:2] for points in self.objects):
+                return
+            index = len(self.objects)
+            self.objects.append([])
+            self.selected_object.addItem(f'物体 #{index + 1}')
+            self.selected_object.setCurrentIndex(index)
+        else:
+            index = self.selected_object.currentIndex()
+            if index < 0 or any((x, y) == point[:2] for point in self.objects[index]):
+                return
+        self.objects[index].append((x, y, int(mode != 2)))
+        self.edits.append(index)
+        self.mark_edited()
         self.refresh(self.state, self.live)
+
+    def mark_edited(self):
+        if not self.dirty and (self.state.get('executable') or self.state.get('repairable')):
+            self.submit('scan_command', 'invalidate')
+        self.dirty = True
+        self.planning_image = None
 
     def refresh(self, state, live):
         if self.state is not state:
@@ -248,29 +326,43 @@ class ScanPlanningPage(QWidget):
         ready = state.get('ready', False)
         phase = state.get('state')
         frozen = state.get('image')
+        if phase == 'planned' and self.planning_image is not None and frozen is not self.planning_image:
+            self.planning_image = None
+            self.dirty = False
         locked = self.waiting or state.get('pending') or phase in MOTION
-        editable = (ready and frozen is not None and not locked and not state.get('executable')
-                    and phase in {'frozen', 'error'})
+        editable = (ready and frozen is not None and not locked and not state.get('resumable')
+                    and not state.get('completed') and phase in {'frozen', 'error', 'planned'})
         self.image.selectable = editable
-        self.image.points = self.points if frozen is not None else []
+        self.image.points = ([(index, *point) for index, points in enumerate(self.objects, 1) for point in points]
+                             if frozen is not None else [])
         self.image.display((frozen, None) if frozen is not None else live)
         self.image.update()
         self.image_mode.setText('冻结帧' if frozen is not None else '实时画面')
         self.start.setEnabled(not ready and not locked)
         self.freeze.setEnabled(ready and not locked)
-        self.undo.setEnabled(editable and bool(self.points))
+        self.point_mode.setEnabled(editable)
+        self.selected_object.setEnabled(editable and bool(self.objects))
+        self.undo.setEnabled(editable and bool(self.edits))
         self.clear.setEnabled(not locked and frozen is not None)
-        self.plan.setEnabled(editable and bool(self.points))
-        self.execute.setEnabled(ready and not locked and bool(state.get('executable')))
+        self.plan.setEnabled(editable and bool(self.objects))
+        self.repair.setVisible(bool(state.get('repairable')))
+        self.repair.setEnabled(ready and not locked and not self.dirty and bool(state.get('repairable')))
+        self.execute.setEnabled(ready and not locked and not self.dirty and bool(state.get('executable')))
         self.recheck.setVisible(bool(state.get('resumable')))
         self.recheck.setEnabled(ready and not locked)
         message = state.get('message') or ('冻结画面后，按执行顺序点击多个物体。' if ready
                                           else '等待路径规划后端')
-        self.info.setText(message + (f' · 已选择 {len(self.points)} 个物体' if self.points else ''))
+        if self.dirty and phase == 'planned':
+            message = '提示点已更新，请重新分割并生成轨迹'
+        elif skipped := self.skipped_description():
+            message += f' · {skipped}'
+        self.info.setText(message + (f' · 已选择 {len(self.objects)} 个物体' if self.objects else ''))
         completed = state.get('completed', [])
         current = state.get('current_object')
+        partial = {region['object_id'] for region in state.get('skipped_regions', [])}
         results = '\n'.join(
-            f"#{entry['id']}  " + ('已完成' if entry['id'] in completed else
+            f"#{entry['id']}  " + ('已完成保留段' if entry['id'] in completed and entry['id'] in partial else
+                                  '已完成' if entry['id'] in completed else
                                   '执行中' if entry['id'] == current and phase == 'executing' else
                                   '未完成，待重查' if entry['id'] == current and phase == 'failed' else
                                   entry['error'] or f"{entry['count']} 个轨迹位姿")

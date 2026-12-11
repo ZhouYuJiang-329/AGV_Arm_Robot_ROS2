@@ -1,11 +1,15 @@
+import json
 from threading import Thread
 import time
 
+from arm_manual_interfaces.msg import CheckedPath
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseArray
 import numpy as np
+from pathplanner_ros.batch_execution import SHARED_PATH_TOPIC
 from pathplanner_ros.operator_batch import DRIVER_STATUS
 from pathplanner_ros.pathplanner_ros2_node import PathPlannerROS2Node
+import pytest
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox
@@ -15,6 +19,7 @@ from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Int32, String
 
 from agv_operator_ui.app import OperatorWindow, load_config
+from agv_operator_ui.scan_planning import ScanPlanningPage
 
 
 class FakePlanner:
@@ -48,9 +53,38 @@ def wait_until(predicate, step, seconds=6):
     assert predicate()
 
 
-def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path):
+def test_repair_requires_explicit_execution_confirmation(monkeypatch):
+    qt = QApplication.instance() or QApplication([])
+    commands = []
+    page = ScanPlanningPage(lambda *args: commands.append(args), lambda: None, lambda: None)
+    page.show()
+    try:
+        state = {'ready': True, 'state': 'planned', 'repairable': True}
+        page.refresh(state, None)
+        assert page.repair.isVisible() and not page.execute.isEnabled()
+        page.repair.click()
+        assert commands == [('scan_command', 'repair')]
+
+        skipped = [{'object_id': 3, 'first_point': 92, 'last_point': 96}]
+        page.refresh(dict(state, repairable=False, executable=True, skipped_regions=skipped), None)
+        dialogs = []
+        monkeypatch.setattr(QMessageBox, 'question', lambda *args: dialogs.append(args[2]) or QMessageBox.No)
+        page.execute.click()
+        assert len(commands) == 1
+        assert '92–96' in dialogs[0] and '漏扫' in dialogs[0]
+        monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
+        page.execute.click()
+        assert commands[-1] == ('scan_command', 'execute')
+    finally:
+        page.close()
+        qt.processEvents()
+
+
+@pytest.mark.parametrize('shared', [False, True])
+def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path, shared):
     monkeypatch.setenv('ROS_DOMAIN_ID', '148')
     rclpy.init(args=['--ros-args', '-p', 'operator_mode:=true',
+                    '-p', f'operator_shared_arm:={str(shared).lower()}',
                     '-p', f'operator_record_directory:={tmp_path}'])
     qt = QApplication.instance() or QApplication([])
     node = PathPlannerROS2Node()
@@ -91,7 +125,7 @@ def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path):
         wait_until(lambda: page.image.selectable, frame)
         click(20, 20)
         click(65, 40)
-        assert page.points == [(20, 20), (65, 40)]
+        assert page.objects == [[(20, 20, 1)], [(65, 40, 1)]]
         page.plan.click()
         wait_until(lambda: page.state.get('state') == 'planned', frame)
         assert fake.calls == [([[20., 20.]], [1]), ([[65., 40.]], [1])]
@@ -101,9 +135,25 @@ def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path):
         assert (record / 'rgb.png').is_file()
         assert len(list(record.glob('plan-*/mask-*.png'))) == 2
         assert not page.execute.isEnabled()
+        if shared:
+            assert '连接支持扫描的机械臂' in page.info.text()
+        assert not page.dirty
+        page.selected_object.setCurrentIndex(0)
+        page.point_mode.setCurrentIndex(1)
+        click(21, 21)
+        page.point_mode.setCurrentIndex(2)
+        click(30, 20)
+        assert page.dirty and '重新分割' in page.info.text()
+        assert not page.execute.isEnabled()
+        page.plan.click()
+        wait_until(lambda: page.state.get('state') == 'planned' and not page.dirty, frame)
+        assert fake.calls == [([[20., 20.], [21., 21.], [30., 20.]], [1, 1, 0]), ([[65., 40.]], [1])]
+        saved_plan = json.loads((record / 'plan-002' / 'objects.json').read_text())
+        assert saved_plan['objects'][0]['prompts'] == {
+            'points_px': [[20., 20.], [21., 21.], [30., 20.]], 'labels': [1, 1, 0]}
         assert node.count_publishers('/path_planner/cartesian_path') == 0
         page.clear.click()
-        wait_until(lambda: not page.points and 'image' not in page.state, frame)
+        wait_until(lambda: not page.objects and 'image' not in page.state, frame)
     finally:
         window.close()
         wait_until(lambda: window.close_complete, qt.processEvents)
@@ -114,9 +164,11 @@ def test_ui_selects_and_plans_multiple_frozen_objects(monkeypatch, tmp_path):
         rclpy.try_shutdown()
 
 
-def test_execute_requires_confirmation_and_reports_driver_result(monkeypatch):
+@pytest.mark.parametrize('shared', [False, True])
+def test_execute_requires_confirmation_and_reports_driver_result(monkeypatch, shared):
     monkeypatch.setenv('ROS_DOMAIN_ID', '149')
-    rclpy.init(args=['--ros-args', '-p', 'operator_mode:=true', '-p', 'batch_execute:=true'])
+    execution_parameter = 'operator_shared_arm' if shared else 'batch_execute'
+    rclpy.init(args=['--ros-args', '-p', 'operator_mode:=true', '-p', execution_parameter + ':=true'])
     qt = QApplication.instance() or QApplication([])
     node = PathPlannerROS2Node()
     driver = rclpy.create_node('agv_hardware_topic_node')
@@ -127,13 +179,17 @@ def test_execute_requires_confirmation_and_reports_driver_result(monkeypatch):
     from geometry_msgs.msg import Pose
     from pathplanner.movl_check import BASE_LINK, JOINT_NAMES
 
-    def move(route):
-        motions.append(route)
+    def move(message):
+        motions.append(message)
+        route = message.trajectory if shared else message
         stamp = route.header.stamp
         driver_status.publish(String(data=f'{stamp.sec}:{stamp.nanosec}|executing|执行中'))
         driver_status.publish(String(data=f'{stamp.sec}:{stamp.nanosec}|completed|完成 1 点'))
 
-    driver.create_subscription(PoseArray, '/path_planner/cartesian_path', move, 10)
+    if shared:
+        driver.create_subscription(CheckedPath, SHARED_PATH_TOPIC, move, 1)
+    else:
+        driver.create_subscription(PoseArray, '/path_planner/cartesian_path', move, 10)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     executor.add_node(driver)
@@ -172,6 +228,9 @@ def test_execute_requires_confirmation_and_reports_driver_result(monkeypatch):
         page.execute.click()
         wait_until(lambda: page.state.get('state') == 'completed', frame)
         assert len(motions) == 1
+        if shared:
+            assert list(motions[0].start_joints_rad) == [0.] * 6
+            assert motions[0].trajectory.header.frame_id == BASE_LINK
         assert '完成 1 点' in page.info.text()
         assert not page.execute.isEnabled()
     finally:

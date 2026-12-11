@@ -147,7 +147,7 @@ def moveit_state_validator(node):
     return validate, scene_metadata
 
 
-def report_markers(objects):
+def report_markers(objects, *, skipped_regions=()):
     header = Header(frame_id=BASE_LINK)
     colors = {
         'pass': ColorRGBA(r=0.15, g=0.85, b=0.30, a=1.0),
@@ -161,7 +161,7 @@ def report_markers(objects):
         for status, color in colors.items():
             segments = [seg for seg in obj['segments']
                         if ('transfer' if seg['status'] == 'pass'
-                            and seg.get('phase') == 'transition' else seg['status']) == status]
+                            and seg.get('phase') in {'transition', 'bypass'} else seg['status']) == status]
             if not segments:
                 continue
             line = Marker(header=header, ns=f'movl_{status}', id=group_index,
@@ -191,6 +191,22 @@ def report_markers(objects):
                           if 'to_label' in failure else
                           f"#{obj['object_id']} {failure['from_point']}->{failure['to_point']}")
             markers.append(label)
+    for index, region in enumerate(skipped_regions, 1):
+        color = ColorRGBA(r=1.0, g=0.25, b=0.7, a=1.0)
+        points = [marker_point(values) for values in region['positions_m']]
+        line = Marker(header=header, ns='movl_skipped_regions', id=index,
+                      type=Marker.LINE_STRIP, color=color, points=points)
+        line.pose.orientation.w = 1.0
+        line.scale.x = 0.005
+        markers.append(line)
+        point = points[len(points) // 2]
+        label = Marker(header=header, ns='movl_skipped_labels', id=index,
+                       type=Marker.TEXT_VIEW_FACING, color=color)
+        label.pose.position = Point(x=point.x, y=point.y, z=point.z + 0.035)
+        label.pose.orientation.w = 1.0
+        label.scale.z = 0.028
+        label.text = f"Skipped #{region['object_id']}:{region['first_point']}-{region['last_point']}"
+        markers.append(label)
     return MarkerArray(markers=markers)
 
 

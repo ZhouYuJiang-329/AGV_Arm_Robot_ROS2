@@ -46,6 +46,7 @@ struct AgvConfig {
     bool rt_mode = false;
     /// 标定专用：连接和反馈先启动，操作者请求手动使能时才切模式并上电。
     bool manual_start_unpowered = false;
+    bool enable_shared_scan = false;
     
     /// @brief 默认运动速度（mm/s）
     double default_speed = 300.0;

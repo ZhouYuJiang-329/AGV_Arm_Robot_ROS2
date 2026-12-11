@@ -11,6 +11,7 @@ import time
 import cv2
 import numpy as np
 import rclpy
+from arm_manual_interfaces.msg import CheckedPath
 from nav_msgs.msg import Odometry
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -18,7 +19,7 @@ from std_msgs.msg import Header, Int32, String
 
 from pathplanner.movl_check import BASE_LINK
 from pathplanner.sam_segmentation import SelectedObject, object_color, validate_prompts
-from .batch_execution import check_batch_route, load_model
+from .batch_execution import check_batch_route, find_scan_bypass, load_model, repairable_scan_segment
 from .batch_preview import build_batch_markers
 from .movl_check_cli import report_markers
 from .movl_publish import verify_start
@@ -52,6 +53,8 @@ class OperatorBatch:
         self.prepared = None
         self.record = None
         self.last_results = []
+        self.repairable_failure = None
+        self.scan_gap = None
         self.completed = set()
         self.boundaries = {}
         self.done_points = 0
@@ -129,11 +132,16 @@ class OperatorBatch:
             elif owner != self.owner or self.frame is None:
                 raise ValueError('冻结帧已失效，请重新冻结 RGB-D')
             elif operation == 'plan':
-                self.start_plan(owner, request['points'])
+                self.start_plan(owner, request.get('objects', request.get('points')))
             elif operation == 'execute':
                 self.execute(owner)
+            elif operation == 'invalidate':
+                self.prepared = None
+                self.repairable_failure = None
             elif operation == 'recheck':
                 self.start_recheck(owner)
+            elif operation == 'repair':
+                self.start_repair(owner)
             elif operation == 'reset':
                 self.clear_markers(self.frame[2])
                 self.owner = self.frame = self.transform = self.prepared = self.record = None
@@ -175,6 +183,7 @@ class OperatorBatch:
             self.record = record
             self.prepared = None
             self.last_results = []
+            self.repairable_failure = self.scan_gap = None
             self.completed.clear()
             self.can_resume = False
             self.clear_markers(stamp)
@@ -194,10 +203,22 @@ class OperatorBatch:
     def start_plan(self, owner, prompts):
         if not isinstance(prompts, list) or not 1 <= len(prompts) <= MAX_OBJECTS:
             raise ValueError(f'请选择 1 至 {MAX_OBJECTS} 个物体')
-        points, _, _ = validate_prompts(self.frame[0].shape, prompts, [1] * len(prompts), None)
-        if len(set(map(tuple, points))) != len(points):
-            raise ValueError('同一个像素只能选一次')
+        objects = []
+        seeds = set()
+        for number, prompt in enumerate(prompts, 1):
+            if isinstance(prompt, dict):
+                points, labels, _ = validate_prompts(self.frame[0].shape, prompt['points'], prompt['labels'])
+            else:
+                points, labels, _ = validate_prompts(self.frame[0].shape, [prompt], [1])
+            if len(set(map(tuple, points))) != len(points):
+                raise ValueError(f'物体 #{number} 的提示点有重复')
+            seed = tuple(next(point for point, label in zip(points, labels) if label == 1))
+            if seed in seeds:
+                raise ValueError('不同物体不能使用同一个起始正点')
+            seeds.add(seed)
+            objects.append((points, labels))
         self.prepared = None
+        self.repairable_failure = self.scan_gap = None
         self.completed.clear()
         self.can_resume = False
         if self.node.batch_execute:
@@ -205,12 +226,12 @@ class OperatorBatch:
         self.processing = True
         self.publish(owner, 'planning', '正在分割并规划各物体轨迹…')
         try:
-            threading.Thread(target=self.plan, args=(owner, points), daemon=True).start()
+            threading.Thread(target=self.plan, args=(owner, objects), daemon=True).start()
         except RuntimeError:
             self.processing = False
             raise
 
-    def plan(self, owner, points):
+    def plan(self, owner, objects):
         try:
             node = self.node
             color, depth, stamp = self.frame
@@ -221,14 +242,14 @@ class OperatorBatch:
             header = Header(stamp=stamp, frame_id=BASE_LINK if self.transform else 'camera_color_frame')
             annotated = color.copy()
             results, summary, masks = [], [], []
-            for index, point in enumerate(points, 1):
+            for index, (points, labels) in enumerate(objects, 1):
                 if not rclpy.ok(context=node.context):
                     return
                 poses, error = [], None
                 selected = SimpleNamespace(object_id=index)
                 color_bgr = object_color(index)
                 try:
-                    mask = planner.perform_segmentation([point], [1])
+                    mask = planner.perform_segmentation(points, labels)
                     pixels = mask > .5
                     count = np.count_nonzero(pixels)
                     if not count:
@@ -237,7 +258,7 @@ class OperatorBatch:
                            for other, other_count in masks):
                         raise ValueError('与前面选择的物体掩码重叠，请检查选点')
                     masks.append((pixels, count))
-                    selected = SelectedObject(index, [list(map(int, point))], [1], None, mask,
+                    selected = SelectedObject(index, points, labels, None, mask,
                                               planner.mask_quality_report)
                     annotated[pixels] = (annotated[pixels] * .65 + np.asarray(color_bgr) * .35)
                     planner.plan_selected_mask(mask, save_artifacts=False)
@@ -254,43 +275,114 @@ class OperatorBatch:
                 summary.append(dict(id=index, count=len(poses), error=error))
             if not rclpy.ok(context=node.context):
                 return
-            self.record.plan(points, results, annotated, header.frame_id)
+            self.record.plan(objects, results, annotated, header.frame_id)
             self.last_results = results
-            node.batch_preview_pub.publish(build_batch_markers(header, results))
-            route_detail = '预览模式'
-            if node.batch_execute:
+            check_execution = node.batch_execute and (
+                not node.operator_shared_arm or self.execution_driver_ready())
+            if check_execution or len(results) < 2:
+                markers = build_batch_markers(header, results)
+                route_detail = '预览模式'
+            else:
+                markers, route_detail = self.plan_transfer_preview(header, results)
+            node.batch_preview_pub.publish(markers)
+            if node.operator_shared_arm and not check_execution:
+                route_detail += ' · 连接支持扫描的机械臂后可重新规划并执行'
+            if check_execution:
                 try:
                     if self.transform is None:
                         raise ValueError('冻结帧缺少机械臂基座 TF')
                     if any(error for _, _, error in results):
                         raise ValueError('存在未通过分割或轨迹规划的物体')
-                    route_detail = self.check_route(results)
+                    route_detail = self.check_route(results, allow_repair=True)
                 except Exception as error:
                     route_detail = '执行检查未通过：' + str(error)
             self.publish(owner, 'planned', route_detail, image=self.preview(annotated),
-                         objects=summary, executable=self.prepared is not None, resumable=False)
+                         objects=summary, executable=self.prepared is not None, resumable=False,
+                         repairable=self.repairable_failure is not None, skipped_regions=[])
         except Exception as error:
             self.publish(owner, 'error', str(error))
         finally:
             self.processing = False
 
-    def check_route(self, results, obstacle_top=None):
+    def plan_transfer_preview(self, header, results):
+        if any(error or not poses for _, poses, error in results):
+            detail = '存在规划失败的物体，无法生成整批转场预览'
+        elif header.frame_id != BASE_LINK:
+            detail = '冻结帧缺少机械臂基座 TF，当前仅显示各物体扫描线'
+        else:
+            try:
+                if self.model is None:
+                    self.model = load_model()
+                return (build_batch_markers(header, results, model=self.model),
+                        'RViz 紫色线为转场预览，尚未经过执行检查')
+            except Exception as error:
+                detail = f'转场预览生成失败：{error}'
+        return build_batch_markers(header, results), detail
+
+    def check_route(self, results, obstacle_top=None, *, allow_repair=False):
         initial = self.node.current_arm_joints()
         if self.model is None:
             self.model = load_model()
         report, message = check_batch_route(self.model, results, initial, allow_single=True,
-                                            obstacle_top_m=obstacle_top)
+                                            obstacle_top_m=obstacle_top, scan_gap=self.scan_gap)
         self.record.checked_route(report, message)
-        self.node.execution_preview_pub.publish(report_markers(report['objects']))
+        self.node.execution_preview_pub.publish(report_markers(
+            report['objects'], skipped_regions=report.get('skipped_regions', [])))
         route_status = report['objects'][0]['status']
         if route_status not in ('pass', 'warning'):
             failed = next(segment for segment in report['objects'][0]['segments']
                           if segment['status'] == 'failed')
+            if allow_repair and repairable_scan_segment(failed, results):
+                self.repairable_failure = failed
             codes = ', '.join(issue['code'] for issue in failed['issues'])
             raise ValueError(f"{failed['from_label']} → {failed['to_label']}: {codes}")
         self.boundaries = object_boundaries(report)
         self.prepared = initial, message
         return f'剩余物体 MoveL 检查 {route_status}，共 {len(message.poses)} 点'
+
+    def start_repair(self, owner):
+        if self.repairable_failure is None or not self.node.batch_execute or self.completed:
+            raise ValueError('当前没有可重规划的扫描段')
+        self.processing = True
+        self.publish(owner, 'planning', '正在尝试绕过失败区域并重新检查整批…',
+                     executable=False, repairable=False)
+        try:
+            threading.Thread(target=self.repair, args=(owner,), daemon=True).start()
+        except RuntimeError:
+            self.processing = False
+            raise
+
+    def repair(self, owner):
+        try:
+            initial = self.node.current_arm_joints()
+            checked = find_scan_bypass(
+                self.model, self.last_results, initial, self.repairable_failure,
+                keep_running=lambda: rclpy.ok(context=self.node.context),
+            )
+            if not rclpy.ok(context=self.node.context):
+                return
+            if checked is None:
+                raise ValueError('未找到通过整批 MoveL 检查的绕行路线')
+            report, message = checked
+            boundaries = object_boundaries(report)
+            self.record.checked_route(report, message)
+            skipped = report['skipped_regions']
+            self.node.execution_preview_pub.publish(report_markers(
+                report['objects'], skipped_regions=skipped))
+            # The original scan lines include the omitted region. Show the checked
+            # route and the dedicated skip markers in RViz for this candidate.
+            self.node.batch_preview_pub.publish(build_batch_markers(Header(frame_id=BASE_LINK), []))
+            self.scan_gap = skipped[0]
+            self.repairable_failure = None
+            self.boundaries = boundaries
+            self.prepared = initial, message
+            status = report['objects'][0]['status']
+            self.publish(owner, 'planned', f'绕行后的整批 MoveL 检查 {status}，请在 RViz 核对',
+                         executable=True, repairable=False, skipped_regions=skipped)
+        except Exception as error:
+            self.publish(owner, 'planned', str(error), executable=False, repairable=True)
+        finally:
+            self.processing = False
 
     def start_recheck(self, owner):
         if not self.can_resume or not self.stopped_joints():
@@ -319,6 +411,13 @@ class OperatorBatch:
         finally:
             self.processing = False
 
+    def execution_driver_ready(self):
+        node = self.node
+        return all([info.node_name for info in lookup(topic)] == ['agv_hardware_topic_node']
+                   for topic, lookup in ((node.output_cartesian_path_topic,
+                                          node.get_subscriptions_info_by_topic),
+                                         (DRIVER_STATUS, node.get_publishers_info_by_topic)))
+
     def execute(self, owner):
         node = self.node
         if not node.batch_execute or self.prepared is None:
@@ -330,11 +429,11 @@ class OperatorBatch:
         if node.count_publishers('/arm2_manual/heartbeat'):
             raise ValueError('请先结束机械臂手动控制和实时标定会话')
         if not self.power or time.monotonic() - self.power[0] > .5 or self.power[1] != 0:
-            raise ValueError('机械臂上电状态未确认')
-        if not all([info.node_name for info in lookup(topic)] == ['agv_hardware_topic_node']
-                   for topic, lookup in ((node.output_cartesian_path_topic,
-                                          node.get_subscriptions_info_by_topic),
-                                         (DRIVER_STATUS, node.get_publishers_info_by_topic))):
+            detail = '机械臂上电状态未确认'
+            if node.operator_shared_arm:
+                detail += '，请到「机械臂」页使能后返回'
+            raise ValueError(detail)
+        if not self.execution_driver_ready():
             raise ValueError('需要单一的带执行反馈的 arm2 驱动')
         if node.count_publishers(node.output_cartesian_path_topic) != 1:
             raise ValueError('存在其他机械臂路径发布者')
@@ -353,7 +452,9 @@ class OperatorBatch:
         self.done_points = 0
         self.can_resume = False
         try:
-            node.cartesian_path_pub.publish(message)
+            output = (CheckedPath(trajectory=message, start_joints_rad=initial.tolist())
+                      if node.operator_shared_arm else message)
+            node.cartesian_path_pub.publish(output)
         except Exception:
             self.route_stamp = None
             if self.record is not None:

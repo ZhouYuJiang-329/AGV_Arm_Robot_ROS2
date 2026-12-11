@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import rclpy
+from arm_manual_interfaces.msg import CheckedPath
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
@@ -30,7 +31,8 @@ from visualization_msgs.msg import MarkerArray
 
 from .batch_preview import build_batch_markers, save_batch_preview
 from .batch_execution import (
-    FEEDBACK_TOPIC, PREVIEW_TOPIC, check_batch_route, confirm_route, joint_positions, load_model,
+    FEEDBACK_TOPIC, PREVIEW_TOPIC, SHARED_PATH_TOPIC, check_batch_route, confirm_route,
+    joint_positions, load_model,
 )
 from .movl_check_cli import report_markers, write_report
 from .movl_publish import verify_start
@@ -81,6 +83,7 @@ class PathPlannerROS2Node(Node):
                 ('batch_mode', False),
                 ('batch_execute', False),
                 ('operator_mode', False),
+                ('operator_shared_arm', False),
                 ('operator_record_directory', str(Path.home() / 'agv_scan_tasks')),
                 ('operator_require_stationary', False),
                 ('batch_max_rgbd_skew_ms', 100.0),  # 是否启用交互模式
@@ -96,8 +99,13 @@ class PathPlannerROS2Node(Node):
         self.output_cartesian_path_topic = self.get_parameter('output_cartesian_path_topic').value
         self.enable_visualization = self.get_parameter('enable_visualization').value
         self.operator_mode = self.get_parameter('operator_mode').value
+        self.operator_shared_arm = (
+            self.operator_mode and self.get_parameter('operator_shared_arm').value)
         self.batch_mode = self.operator_mode or self.get_parameter('batch_mode').value
-        self.batch_execute = self.batch_mode and self.get_parameter('batch_execute').value
+        self.batch_execute = self.batch_mode and (
+            self.operator_shared_arm or self.get_parameter('batch_execute').value)
+        if self.operator_shared_arm:
+            self.output_cartesian_path_topic = SHARED_PATH_TOPIC
         self.interactive_mode = not self.operator_mode and (
             self.batch_mode or self.get_parameter('interactive_mode').value)
         self.batch_max_rgbd_skew_ms = self.get_parameter('batch_max_rgbd_skew_ms').value
@@ -123,7 +131,8 @@ class PathPlannerROS2Node(Node):
                 MarkerArray, '/path_planner/batch_preview', preview_qos
             )
             if self.batch_execute:
-                self.cartesian_path_pub = self.create_publisher(PoseArray, self.output_cartesian_path_topic, 1)
+                path_type = CheckedPath if self.operator_shared_arm else PoseArray
+                self.cartesian_path_pub = self.create_publisher(path_type, self.output_cartesian_path_topic, 1)
                 self.execution_preview_pub = self.create_publisher(MarkerArray, PREVIEW_TOPIC, preview_qos)
                 self.arm_feedback_sub = self.create_subscription(
                     JointState, FEEDBACK_TOPIC, self.arm_feedback_callback, qos_profile_sensor_data)

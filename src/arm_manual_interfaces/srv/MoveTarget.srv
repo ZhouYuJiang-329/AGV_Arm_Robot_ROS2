@@ -1,0 +1,8 @@
+# Joint target in radians, or SDK reference TCP pose in metres and radians.
+bool cartesian
+float64[6] target
+float64 speed_scale
+---
+bool success
+string message
+float64[6] target

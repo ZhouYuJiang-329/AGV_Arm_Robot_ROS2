@@ -6,15 +6,20 @@ from tempfile import mkdtemp
 
 import cv2
 from geometry_msgs.msg import Point
-from std_msgs.msg import ColorRGBA
+from std_msgs.msg import ColorRGBA, Header
 from visualization_msgs.msg import Marker, MarkerArray
 
+from pathplanner.movl_check import Limits, segment_samples
 from pathplanner.sam_segmentation import object_color
+from .batch_execution import build_scan_route
 
 
-def build_batch_markers(header, results):
+def build_batch_markers(header, results, *, model=None):
     """Replace the previous preview with one independent route per successful object."""
-    markers = [Marker(header=header, action=Marker.DELETEALL)]
+    # The points are already in their preview frame. Let RViz use the latest TF
+    # even when it opens after the frozen image timestamp has aged out of its buffer.
+    marker_header = Header(frame_id=header.frame_id)
+    markers = [Marker(header=marker_header, action=Marker.DELETEALL)]
     for selected, poses, _ in results:
         if not poses:
             continue
@@ -26,19 +31,45 @@ def build_batch_markers(header, results):
             ('batch_paths', Marker.LINE_STRIP, 0.003),
             ('batch_samples', Marker.POINTS, 0.006),
         ):
-            marker = Marker(header=header, ns=namespace, id=object_id, type=marker_type,
+            marker = Marker(header=marker_header, ns=namespace, id=object_id, type=marker_type,
                             color=color, points=points)
             marker.pose.orientation.w = 1.0
             marker.scale.x = marker.scale.y = size
             markers.append(marker)
         first = points[0]
-        label = Marker(header=header, ns='batch_labels', id=object_id,
+        label = Marker(header=marker_header, ns='batch_labels', id=object_id,
                        type=Marker.TEXT_VIEW_FACING, text=f'#{object_id}', color=color)
         label.pose.position = Point(x=first.x, y=first.y, z=first.z + 0.02)
         label.pose.orientation.w = 1.0
         label.scale.z = 0.026
         markers.append(label)
+    if model is not None:
+        markers.extend(transfer_markers(marker_header, model, results))
     return MarkerArray(markers=markers)
+
+
+def transfer_markers(header, model, results):
+    """Draw the probe TCP during each geometric transfer in selection order."""
+    route, _ = build_scan_route(model, results)
+    tool_to_scan = model.scan_to_tool.inverse()
+    limits = Limits()
+    color = ColorRGBA(r=0.9, g=0.3, b=1.0, a=1.0)
+    markers = []
+    for previous, step in zip(route, route[1:]):
+        if step.phase != 'transition':
+            continue
+        if step.label == 'retract':
+            marker = Marker(header=header, ns='batch_unchecked_transfers', id=len(markers) + 1,
+                            type=Marker.LINE_STRIP, color=color)
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = 0.005
+            start = previous.pose.compose(tool_to_scan).position
+            marker.points.append(Point(x=float(start[0]), y=float(start[1]), z=float(start[2])))
+            markers.append(marker)
+        for _, pose in segment_samples(previous.pose, step.pose, limits):
+            x, y, z = pose.compose(tool_to_scan).position
+            markers[-1].points.append(Point(x=float(x), y=float(y), z=float(z)))
+    return markers
 
 
 def save_batch_preview(header, results, camera_to_base, *, root=None):

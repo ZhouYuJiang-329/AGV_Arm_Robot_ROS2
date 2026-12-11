@@ -14,7 +14,7 @@ from PyQt5.QtCore import QThread
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Bool, Header, String
@@ -32,6 +32,7 @@ DEVICE_NODES = {
     'AGV': {'lidar_node', 'operator_manual_agv_gate', 'navigation_guard',
             'robot_move', 'robot_move_node', 'universal_robot_driver'},
 }
+CAMERA_STREAMS = {'color': 'RGB', 'depth': '深度'}
 
 
 class OperatorRos(Node):
@@ -48,6 +49,11 @@ class OperatorRos(Node):
         self.bridge = CvBridge()
         self.raw_images = {}
         self.images = {}
+        self.camera_readers = {}
+        self.camera_policies = {}
+        self.camera_reader_since = {}
+        self.camera_retries = dict.fromkeys(CAMERA_STREAMS, 0)
+        self.camera_publishers = dict.fromkeys(CAMERA_STREAMS, False)
         self.errors = {}
         self.description = ''
         self.links = []
@@ -72,10 +78,36 @@ class OperatorRos(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(String, config['description_topic'], self.receive_description,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        for key in ('color', 'depth'):
-            self.create_subscription(Image, config[key + '_topic'],
-                                     lambda msg, name=key: self.receive_image(name, msg),
-                                     qos_profile_sensor_data)
+        for key in CAMERA_STREAMS:
+            self.subscribe_camera(key, ReliabilityPolicy.RELIABLE)
+
+    def subscribe_camera(self, key, policy):
+        if old_reader := self.camera_readers.get(key):
+            self.destroy_subscription(old_reader)
+            self.raw_images.pop(key, None)
+            self.images.pop(key, None)
+            self.camera_retries[key] += 1
+        self.camera_reader_since[key] = time.monotonic()
+        self.camera_policies[key] = policy
+        self.camera_readers[key] = self.create_subscription(
+            Image, self.cfg[key + '_topic'], lambda message: self.receive_image(key, message),
+            QoSProfile(depth=1, reliability=policy))
+
+    def check_camera_streams(self, now, force=False):
+        for key in CAMERA_STREAMS:
+            publishers = self.get_publishers_info_by_topic(self.cfg[key + '_topic'])
+            self.camera_publishers[key] = bool(publishers)
+            policy = self.camera_policies[key]
+            if publishers:
+                policy = (ReliabilityPolicy.BEST_EFFORT if all(
+                    endpoint.qos_profile.reliability == ReliabilityPolicy.BEST_EFFORT
+                    for endpoint in publishers) else ReliabilityPolicy.RELIABLE)
+            since = self.camera_reader_since[key]
+            last = self.raw_images.get(key, (since,))[0]
+            stalled = (bool(publishers) and now - last >= max(2.0, self.cfg['feedback_timeout'])
+                       and (not self.camera_retries[key] or now - since >= 5.0))
+            if force or policy != self.camera_policies[key] or stalled:
+                self.subscribe_camera(key, policy)
 
     def receive_image(self, name, message):
         self.raw_images[name] = (time.monotonic(), message)
@@ -229,7 +261,12 @@ class OperatorRos(Node):
             guard_state = status.message
             if status.level >= DiagnosticStatus.ERROR:
                 errors['AGV 守卫'] = guard_state
+        camera_streams = {key: {'publisher': self.camera_publishers[key],
+                                'age': now - self.raw_images[key][0] if key in self.raw_images else None,
+                                'retries': self.camera_retries[key], 'error': self.errors.get(key)}
+                          for key in CAMERA_STREAMS}
         return {'present': present, 'ready': ready, 'arm': arm, 'images': image_views,
+                'camera_streams': camera_streams,
                 'task_graph': names, 'task_stopped': self.task_stop_confirmed(now),
                 'task_parked': self.task_parked,
                 'arm_handoff': self.arm.heartbeat is None and not self.arm.busy,
@@ -269,7 +306,10 @@ class OperatorRos(Node):
                      and fields.get('zero_ack') == 'true')))
 
     def command(self, name, args):
-        if self.scan_planning.moving and (name in {'arm_enable', 'jog', 'cartesian', 'agv_enable'}
+        if name == 'camera_resubscribe':
+            self.check_camera_streams(time.monotonic(), force=True)
+            return
+        if self.scan_planning.moving and (name in {'arm_enable', 'jog', 'cartesian', 'arm_target', 'agv_enable'}
                 or name == 'navigation_enable' and args[0]
                 or name == 'arm_route' and args[0]):
             raise ValueError('机械臂正在执行批量轨迹')
@@ -307,6 +347,11 @@ class OperatorRos(Node):
                 self.arm.jog(*args)
             elif name == 'cartesian':
                 self.arm.jog_cartesian(*args)
+            elif name == 'arm_target':
+                prefix = self.cfg['arm_service_prefix'].rstrip('/')
+                if self.count_services(prefix + '/move_target') != 1:
+                    raise ValueError('需要唯一的机械臂绝对目标服务')
+                self.arm.move_target(*args)
 
 
 class RosWorker(QThread):
@@ -333,6 +378,7 @@ class RosWorker(QThread):
             executor = SingleThreadedExecutor()
             executor.add_node(node)
             last_frame = 0.0
+            last_camera_check = 0.0
             shutting_down = None
             while rclpy.ok():
                 if self.isInterruptionRequested():
@@ -350,6 +396,9 @@ class RosWorker(QThread):
                     pulse = self.pulse
                 if shutting_down is None:
                     self.handle_commands(node)
+                    if now - last_camera_check >= .5:
+                        node.check_camera_streams(now)
+                        last_camera_check = now
                 if node.arm.enabled and (now - pulse[0] > 0.4 or not node.arm_exclusive()
                                          or not node.arm.feedback.fresh(node.arm.now_ns())):
                     node.arm.stop()

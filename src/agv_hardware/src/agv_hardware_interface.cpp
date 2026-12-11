@@ -81,6 +81,21 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                     req->speed_scale, res->target_positions, res->message);
             } catch (const std::exception& e) { res->success = false; res->message = e.what(); }
         });
+    manual_target_srv_ = cmd_node_->create_service<arm_manual_interfaces::srv::MoveTarget>(
+        "/arm2_manual/move_target", [this](const std::shared_ptr<arm_manual_interfaces::srv::MoveTarget::Request> req,
+                                           std::shared_ptr<arm_manual_interfaces::srv::MoveTarget::Response> res) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            const auto can_start = [this]() {
+                return accept_commands_.load() && arm_active_ && manual_mode_.load() &&
+                    std::chrono::steady_clock::now() - manual_heartbeat_ <= std::chrono::seconds(1);
+            };
+            try {
+                if (!can_start()) { res->message = "手动控制未使能或心跳超时"; return; }
+                res->success = robot_controller_->manualMoveTarget(req->cartesian, req->target,
+                    req->speed_scale, can_start, res->message);
+                if (res->success) res->target = req->target;
+            } catch (const std::exception& e) { res->success = false; res->message = e.what(); }
+        });
     manual_cartesian_srv_ = cmd_node_->create_service<arm_manual_interfaces::srv::JogCartesian>(
         "/arm2_manual/cartesian", [this](const std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Request> req,
                                        std::shared_ptr<arm_manual_interfaces::srv::JogCartesian::Response> res) {
@@ -178,9 +193,8 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
     // 4. 轨迹路径订阅者 (PoseArray)
     cartesian_path_status_pub_ = cmd_node_->create_publisher<std_msgs::msg::String>(
         "/arm2_path/status", 10);
-    cartesian_path_sub_ = cmd_node_->create_subscription<geometry_msgs::msg::PoseArray>(
-        "/path_planner/cartesian_path", 10,
-        [this](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
+    const auto execute_path = [this](const geometry_msgs::msg::PoseArray* msg,
+                                    const std::array<double, 6>* checked_start) {
             std::size_t completed_points = 0;
             const auto report = [this, &msg, &completed_points](const char* state, const std::string& detail) {
                 std_msgs::msg::String status;
@@ -235,11 +249,40 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
 
             std::lock_guard<std::mutex> lock(io_mutex_);
             if (!accept_commands_.load() || !arm_active_ || manual_mode_.load() ||
-                config_.manual_start_unpowered) {
+                (config_.manual_start_unpowered && !checked_start)) {
                 RCLCPP_WARN(cmd_node_->get_logger(), "机械臂未处于路径执行模式，已忽略本条路径");
                 report("failed", "机械臂未处于路径执行模式");
                 return;
             }
+            if (checked_start) {
+                const auto stamp = msg->header.stamp;
+                const auto stamp_ns = static_cast<int64_t>(stamp.sec) * 1000000000LL + stamp.nanosec;
+                const auto age_ns = cmd_node_->now().nanoseconds() - stamp_ns;
+                if (stamp_ns <= last_shared_path_stamp_ns_ || age_ns < 0 || age_ns > 1000000000LL) {
+                    report("failed", "路径指令已过期或已经执行");
+                    return;
+                }
+                std::array<double, 6> actual;
+                if (config_.rt_mode ||
+                    robot_controller_->getPowerState() != rokae::PowerState::on ||
+                    robot_controller_->GetRobotState() != rokae::OperationState::idle ||
+                    !robot_controller_->readJointPositions(actual)) {
+                    report("failed", "机械臂未上电、未停稳或缺少关节反馈");
+                    return;
+                }
+                constexpr double start_tolerance_rad = 0.017453292519943295;  // 1 degree
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    if (!std::isfinite((*checked_start)[i]) || !std::isfinite(actual[i]) ||
+                        std::abs(actual[i] - (*checked_start)[i]) > start_tolerance_rad) {
+                        report("failed", "当前关节位置与规划起点不符，请重新规划");
+                        return;
+                    }
+                }
+                last_shared_path_stamp_ns_ = stamp_ns;
+            }
+            // Manual enable sets the SDK online multiplier to 1. Preserve the scan
+            // speed used by the dedicated driver, which applies speed_ratio online.
+            const double speed = checked_start ? 100.0 * config_.speed_ratio : 100.0;
             report("executing", "驱动已接收轨迹，共 " + std::to_string(cartesian_path.size()) + " 点");
             RCLCPP_INFO(cmd_node_->get_logger(), "下发整条规划轨迹，共 %zu 个点", cartesian_path.size());
             for (std::size_t i = 0; i < cartesian_path.size(); ++i) {
@@ -250,7 +293,7 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
                     report("failed", "机械臂未就绪，未下发第 " + std::to_string(i + 1) + " 点");
                     return;
                 }
-                if (!robot_controller_->sendCartesianCommand({point}, "linear", 100.0)) {
+                if (!robot_controller_->sendCartesianCommand({point}, "linear", speed)) {
                     RCLCPP_ERROR(cmd_node_->get_logger(), "第 %zu 个路径点发送失败，停止下发", i + 1);
                     report("failed", "第 " + std::to_string(i + 1) + " 点发送失败");
                     return;
@@ -265,7 +308,20 @@ hardware_interface::CallbackReturn AgvHardwareInterface::on_init
             }
             RCLCPP_INFO(cmd_node_->get_logger(), "笛卡尔路径执行完成，共 %zu 个点", cartesian_path.size());
             report("completed", "机械臂已完成 " + std::to_string(cartesian_path.size()) + " 个路径点");
-        });
+    };
+    if (config_.enable_shared_scan) {
+        shared_path_sub_ = cmd_node_->create_subscription<arm_manual_interfaces::msg::CheckedPath>(
+            "/arm2_path/execute_checked", 1,
+            [execute_path](const arm_manual_interfaces::msg::CheckedPath::SharedPtr msg) {
+                execute_path(&msg->trajectory, &msg->start_joints_rad);
+            });
+    } else {
+        cartesian_path_sub_ = cmd_node_->create_subscription<geometry_msgs::msg::PoseArray>(
+            "/path_planner/cartesian_path", 10,
+            [execute_path](const geometry_msgs::msg::PoseArray::SharedPtr msg) {
+                execute_path(msg.get(), nullptr);
+            });
+    }
     
     
     return hardware_interface::CallbackReturn::SUCCESS;

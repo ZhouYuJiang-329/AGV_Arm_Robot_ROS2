@@ -22,9 +22,9 @@ feedback_timeout: 1.0
 startup_timeout: 25.0
 depth_16u_to_mm: 1.0
 depth_display_max_mm: 4000.0
-arm_ip: ''
+arm_ip: '192.168.1.158'
 arm_local_ip: auto
-agv_ip: ''
+agv_ip: '192.168.1.109'
 agv_odometry_params: ''
 agv_lidar_mounts: ''
 agv_manual_profile: ''

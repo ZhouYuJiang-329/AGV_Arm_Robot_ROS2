@@ -301,6 +301,69 @@ bool RobotController::manualJointMove(std::size_t index, double delta, double sp
     std::array<double, 6> current;
     if (!readJointPositions(current)) { message = "实际关节读取失败"; return false; }
     if (!manualJointTarget(current, index, delta, speed, target, message)) return false;
+    return queueManualJointTarget(target, speed, message);
+}
+
+bool RobotController::manualMoveTarget(bool cartesian, const std::array<double, 6>& target,
+                                      double speed, const std::function<bool()>& can_start,
+                                      std::string& message)
+{
+    if (!std::isfinite(speed) || speed < 0.01 || speed > 1.0 ||
+        !std::all_of(target.begin(), target.end(), [](double value) { return std::isfinite(value); })) {
+        message = "目标值或速度比例无效";
+        return false;
+    }
+    if (!manualReady(message)) return false;
+    if (getPowerState() != rokae::PowerState::on) {
+        message = "机械臂未上电";
+        return false;
+    }
+    std::array<double, 6> current;
+    if (!readJointPositions(current)) { message = "实际关节读取失败"; return false; }
+    auto joint_target = target;
+    if (cartesian) {
+        const auto tool = robot_->toolset(ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        auto pose = robot_->cartPosture(rokae::CoordinateType::endInRef, ec_);
+        if (ec_) { message = ec_.message(); return false; }
+        std::copy_n(target.begin(), 3, pose.trans.begin());
+        std::copy_n(target.begin() + 3, 3, pose.rpy.begin());
+        joint_target = robot_->model().calcIk(pose, tool, ec_);
+        if (ec_) { message = "SDK 逆解失败：" + ec_.message(); return false; }
+        const auto verified = robot_->toolset(ec_);
+        if (ec_ || tool.end.trans != verified.end.trans || tool.end.rpy != verified.end.rpy ||
+            tool.ref.trans != verified.ref.trans || tool.ref.rpy != verified.ref.rpy) {
+            message = "无法确认工具和工件参考系保持一致";
+            return false;
+        }
+    }
+    const auto within_limit = [](double value) { return std::isfinite(value) && std::abs(value) <= 3.0; };
+    if (!std::all_of(current.begin(), current.end(), within_limit) ||
+        !std::all_of(joint_target.begin(), joint_target.end(), within_limit)) {
+        message = "实际关节或目标超出工程 arm2 限位 [-3,3] rad";
+        return false;
+    }
+    std::array<double, 6> verified_joints;
+    if (!readJointPositions(verified_joints)) { message = "无法复核实际关节"; return false; }
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        if (std::abs(verified_joints[i] - current[i]) > 0.0005) {
+            message = "目标检查期间机械臂发生移动，请停稳后重试";
+            return false;
+        }
+    }
+    if (!manualReady(message) || !queueManualJointTarget(joint_target, speed, message, can_start)) return false;
+    if (cartesian) {
+        manual_cartesian_pending_ = true;
+        manual_pose_target_ = target;
+    }
+    message = "绝对目标已接收，等待实际反馈到位";
+    return true;
+}
+
+bool RobotController::queueManualJointTarget(const std::array<double, 6>& target, double speed,
+                                             std::string& message, const std::function<bool()>& can_start)
+{
+    if (can_start && !can_start()) { message = "手动控制心跳已超时"; return false; }
     ec_.clear();
     robot_->moveReset(ec_);
     if (ec_) { message = ec_.message(); return false; }
@@ -311,6 +374,11 @@ bool RobotController::manualJointMove(std::size_t index, double delta, double sp
     command.zone = 0.0;
     robot_->moveAppend(command, current_cmd_id_, ec_);
     if (ec_) { message = ec_.message(); return false; }
+    if (can_start && !can_start()) {
+        robot_->moveReset(ec_);
+        message = "手动控制心跳已超时，未启动运动";
+        return false;
+    }
     robot_->moveStart(ec_);
     if (ec_) { message = ec_.message(); robot_->moveReset(ec_); return false; }
     nrt_executing_ = true;

@@ -10,7 +10,7 @@ import time
 
 from ament_index_python.packages import get_package_share_directory
 from handeye_calibration.gui import CalibrationWindow
-from PyQt5.QtCore import QSize, Qt, QTimer
+from PyQt5.QtCore import QSettings, QSize, Qt, QTimer
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPlainTextEdit,
@@ -21,10 +21,11 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.utilities import remove_ros_args
 import yaml
 
+from .arm_targets import ArmTargets
 from .images import ImageView
 from .model import RobotModel
 from .navigation_view import NavigationPage
-from .processes import Processes, launch_command
+from .processes import Processes, ipv4_address, launch_command
 from .ros_worker import RosWorker
 from .scan_planning import MOTION, ScanPlanningPage
 from .theme import apply_theme, label, navigation_icon, panel, tone
@@ -121,7 +122,9 @@ class OperatorWindow(QMainWindow):
         self.build_calibration()
         self.navigation_page = NavigationPage(self.command)
         self.pages.addWidget(self.navigation_page)
-        self.scan_page = ScanPlanningPage(self.command, self.launch_planner, self.open_planner_rviz)
+        self.scan_page = ScanPlanningPage(
+            self.command, self.launch_planner, self.open_planner_rviz,
+            stop_backend=self.stop_scan_backend)
         self.pages.addWidget(self.scan_page)
         self.scan_task = ScanTask(self.processes, self.submit, self.write_log)
         self.workflow_page = WorkflowPage(
@@ -233,6 +236,10 @@ class OperatorWindow(QMainWindow):
             ('X', 'Y', 'Z', 'Rx', 'Ry', 'Rz'), self.cartesian)
         cart_form.addRow(cart_axes)
         tabs.addTab(cart, '笛卡尔点动')
+        self.joint_targets = ArmTargets(False, self.command)
+        self.cartesian_targets = ArmTargets(True, self.command)
+        tabs.addTab(self.joint_targets, '关节目标')
+        tabs.addTab(self.cartesian_targets, 'TCP 目标')
         layout.addStretch()
         self.pages.addWidget(page)
 
@@ -299,18 +306,29 @@ class OperatorWindow(QMainWindow):
 
     def build_camera(self):
         page = QWidget()
-        layout = QHBoxLayout(page)
+        layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+        toolbar = QHBoxLayout()
+        toolbar.addStretch(1)
+        button('重新订阅相机', lambda: self.command('camera_resubscribe'), toolbar)
+        layout.addLayout(toolbar)
+        streams = QHBoxLayout()
+        layout.addLayout(streams, 1)
+        self.camera_stream_status = {}
         for key, title in (('color_view', '彩色图'), ('depth_view', '深度图')):
             group, column = panel(title)
             view = ImageView('等待' + title)
             setattr(self, key, view)
             column.addWidget(view, 1)
+            status = label('等待发布者', 'hint')
+            status.setWordWrap(True)
+            self.camera_stream_status[key.split('_')[0]] = status
+            column.addWidget(status)
             if key == 'depth_view':
                 distance = label('移动鼠标查看像素深度', 'hint')
                 view.sample.connect(lambda sample: distance.setText(sample or '移动鼠标查看像素深度'))
                 column.addWidget(distance)
-            layout.addWidget(group, 1)
+            streams.addWidget(group, 1)
         self.pages.addWidget(page)
 
     def build_connections(self):
@@ -326,6 +344,8 @@ class OperatorWindow(QMainWindow):
         self.fields = {}
         self.start_buttons = {}
         self.connection_states = {}
+        self.connection_settings = QSettings('AGV', 'OperatorUI')
+        saved_ips = self.connection_settings.value('connections/defaults', {}, type=dict)
         network_devices = {'arm_ip': '机械臂', 'agv_ip': 'AGV'}
         placeholders = {'arm_ip': '例如 192.168.1.10', 'agv_ip': '例如 192.168.1.20',
                         'arm_local_ip': 'auto 或本机网卡 IPv4'}
@@ -334,7 +354,7 @@ class OperatorWindow(QMainWindow):
             ('agv_ip', 'AGV IP'), ('agv_odometry_params', 'AGV 里程计配置'),
             ('agv_lidar_mounts', '双雷达安装配置'), ('agv_manual_profile', 'AGV 手动守卫配置'),
         ):
-            field = QLineEdit(self.config[key])
+            field = QLineEdit(saved_ips.get(key, self.config[key]) if key in network_devices else self.config[key])
             field.setPlaceholderText(placeholders.get(key, ''))
             self.fields[key] = field
             if device := network_devices.get(key):
@@ -344,6 +364,9 @@ class OperatorWindow(QMainWindow):
                 connect.setEnabled(False)
                 self.start_buttons[device] = connect
                 field.returnPressed.connect(connect.click)
+                if device == '机械臂':
+                    self.disconnect_arm = button('断开机械臂', self.disconnect_manual_arm, row)
+                    self.disconnect_arm.setEnabled(False)
                 form.addRow(title, row)
                 state = label('未连接', 'hint')
                 state.setWordWrap(True)
@@ -351,6 +374,10 @@ class OperatorWindow(QMainWindow):
                 form.addRow('', state)
             else:
                 form.addRow(title, field)
+        self.save_connection_ips = button('保存为默认地址', self.save_default_ips, layout)
+        self.default_ips_status = label(role='hint')
+        self.default_ips_status.setWordWrap(True)
+        layout.addWidget(self.default_ips_status)
         layout.addStretch(1)
         startup, startup_layout = panel('设备启动')
         columns.addWidget(startup, 1)
@@ -373,6 +400,18 @@ class OperatorWindow(QMainWindow):
         self.start_selected.setEnabled(False)
         startup_layout.addStretch(1)
         self.pages.addWidget(page)
+
+    def save_default_ips(self):
+        try:
+            addresses = {'arm_ip': ipv4_address(self.fields['arm_ip'].text(), '机械臂'),
+                         'agv_ip': ipv4_address(self.fields['agv_ip'].text(), 'AGV')}
+        except ValueError as error:
+            self.default_ips_status.setText(str(error))
+            return
+        self.connection_settings.setValue('connections/defaults', addresses)
+        self.connection_settings.sync()
+        saved = self.connection_settings.status() == QSettings.NoError
+        self.default_ips_status.setText('已保存，下次打开会自动填入' if saved else '默认地址保存失败')
 
     def build_calibration(self):
         self.calibration = CalibrationWindow(embedded=True, use_sim_time=self.config['use_sim_time'])
@@ -454,6 +493,7 @@ class OperatorWindow(QMainWindow):
             return
         command = ['ros2', 'launch', 'pathplanner', 'ros2_pathplanner_launch.py',
                    'operator_mode:=true', 'preview_rviz:=false',
+                   'operator_shared_arm:=' + str(not self.config['use_sim_time']).lower(),
                    'operator_record_directory:=' + str(Path(self.config['scan_history_directory']).expanduser()),
                    'color_topic:=' + self.config['color_topic'],
                    'depth_topic:=' + self.config['depth_topic'],
@@ -468,6 +508,24 @@ class OperatorWindow(QMainWindow):
         if self.config['use_sim_time']:
             command.extend(['--ros-args', '-p', 'use_sim_time:=true'])
         self.processes.start('轨迹 RViz', command)
+
+    def stop_scan_backend(self):
+        if (self.scan_motion() or self.scan_task.active or self.scan_page.waiting
+                or self.snap.get('scan_planning', {}).get('pending')):
+            return
+        self.submit('scan_command', 'reset')
+        self.scan_page.reset_points()
+        self.processes.stop('路径规划')
+
+    def can_disconnect_manual_arm(self):
+        return ('机械臂' in self.processes.running and '机械臂' not in self.retry
+                and not self.scan_task.active and not self.calibration_live()
+                and not self.scan_motion() and not self.scan_page.waiting
+                and self.snap.get('arm_handoff', False))
+
+    def disconnect_manual_arm(self):
+        if self.can_disconnect_manual_arm():
+            self.processes.stop('机械臂')
 
     def start_device(self, device):
         if not self.snap.get('ready') or self.snap['ready'][device]:
@@ -507,9 +565,10 @@ class OperatorWindow(QMainWindow):
         if self.calibration_live() or self.scan_motion():
             self.scan_task.message = '请先结束实时标定或当前扫描'
             return
+        agv_field = self.fields['agv_ip']
         self.scan_task.start(profile, self.snap, self.config, self.fields['arm_ip'].text().strip(),
-                             self.fields['arm_local_ip'].text().strip(),
-                             self.fields['agv_ip'].text().strip())
+                             self.fields['arm_local_ip'].text().strip(), agv_field.text().strip(),
+                             prefer_entered_agv_ip=agv_field.isModified())
         if self.scan_task.phase == 'starting_odometry':
             self.submit('scan_command', 'reset')
 
@@ -535,7 +594,7 @@ class OperatorWindow(QMainWindow):
 
     def command(self, name, *args):
         if self.scan_task.active and name in {'navigation_select', 'navigation_enable', 'navigation_cancel',
-                                               'scan_command', 'arm_enable', 'jog', 'cartesian', 'agv_enable'}:
+                                               'scan_command', 'arm_enable', 'jog', 'cartesian', 'arm_target', 'agv_enable'}:
             self.write_log('[到站扫描] 请在任务页操作')
             return
         self.submit(name, *args)
@@ -638,6 +697,8 @@ class OperatorWindow(QMainWindow):
             self.update_selection()
             self.navigation_page.refresh({'reason': 'ROS 工作线程已停止'})
             self.scan_page.refresh({'message': 'ROS 工作线程已停止'}, None)
+            self.scan_page.stop_backend.setEnabled(False)
+            self.disconnect_arm.setEnabled(False)
             for widget in (*self.start_buttons.values(), self.arm_enable, self.agv_enable,
                            *self.joint_buttons, *self.cart_buttons, *self.agv_buttons):
                 widget.setEnabled(False)
@@ -681,9 +742,27 @@ class OperatorWindow(QMainWindow):
         self.summary.setText(self.agv_feedback.text())
         images = self.snap['images']
         self.scan_page.refresh(planning, images.get('color'))
+        self.scan_page.stop_backend.setEnabled(
+            '路径规划' in self.processes.running and not self.scan_task.active
+            and not planning.get('pending') and not self.scan_motion())
+        self.disconnect_arm.setEnabled(self.can_disconnect_manual_arm())
         self.overview_image.display(images.get('color'))
         self.color_view.display(images.get('color'))
         self.depth_view.display(images.get('depth'))
+        for key, stream in self.snap['camera_streams'].items():
+            age = stream['age']
+            if stream['error']:
+                status = '解码失败 · ' + stream['error']
+            elif not stream['publisher']:
+                status = '等待发布者'
+            elif age is None:
+                status = '等待新帧'
+            else:
+                state = '实时' if images.get(key) is not None else '数据过期'
+                status = f'{state} · 最新帧 {age:.2f} 秒前'
+            if stream['retries']:
+                status += f" · 重订阅 {stream['retries']} 次"
+            self.camera_stream_status[key].setText(status)
         self.model.update_model(self.snap['description'], self.snap['model'])
 
     def update_motion(self):
@@ -702,6 +781,8 @@ class OperatorWindow(QMainWindow):
             widget.setEnabled(can_jog)
         for widget in self.cart_buttons:
             widget.setEnabled(can_jog and arm['cartesian_ready'])
+        self.joint_targets.update_arm(arm, can_jog)
+        self.cartesian_targets.update_arm(arm, can_jog)
         current = self.snap['odom']
         self.agv_feedback.setText(
             '速度  vx {:.3f} m/s  vy {:.3f} m/s  ω {:.3f} rad/s'.format(*current)
@@ -724,8 +805,9 @@ class OperatorWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
-        if self.scan_task.active and (self.scan_motion() or self.workflow_page.scan.waiting):
-            self.write_log('[到站扫描] 请等待机械臂执行结果后再退出上位机')
+        if (self.scan_motion() or self.scan_page.waiting
+                or (self.scan_task.active and self.workflow_page.scan.waiting)):
+            self.write_log('[路径规划] 请等待当前规划操作或机械臂执行结果后再退出上位机')
             return
         if self.closing_at is None:
             self.closing_at = time.monotonic()

@@ -9,6 +9,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <functional>
 
 namespace agv_hardware {
 
@@ -66,9 +67,11 @@ public:
     virtual bool readJointPositions(std::array<double, 6>& positions);
     virtual bool manualReady(std::string& message);
     virtual bool enableManualControl(std::string& message);
-    rokae::PowerState getPowerState();
+    virtual rokae::PowerState getPowerState();
     virtual bool manualJointMove(std::size_t index, double delta, double speed,
                          std::array<double, 6>& target, std::string& message);
+    virtual bool manualMoveTarget(bool cartesian, const std::array<double, 6>& target, double speed,
+                                  const std::function<bool()>& can_start, std::string& message);
     virtual bool readCartesianPose(std::array<double, 6>& pose);
     virtual bool manualCartesianMove(unsigned axis, unsigned frame, double delta,
                                     double linear_speed, double angular_speed,
@@ -99,7 +102,7 @@ public:
      * @param speed 运动速度（mm/s）
      * @return true=命令发送成功，false=发送失败
      */
-    bool sendCartesianCommand(const std::vector<std::array<double, 6>>& points,
+    virtual bool sendCartesianCommand(const std::vector<std::array<double, 6>>& points,
                               const std::string& move_type, double speed);
     
     /**
@@ -108,7 +111,7 @@ public:
      * @param cartesian_target 给出时，空闲状态还需通过实际末端到位检查
      * @return true=运动完成，false=超时或出错
      */
-    bool waitForMotionComplete(int timeout_ms = 10000,
+    virtual bool waitForMotionComplete(int timeout_ms = 10000,
                                const std::array<double, 6>* cartesian_target = nullptr);
     
     /**
@@ -122,9 +125,11 @@ public:
      */
     const std::string& getCurrentCommandId() const { return current_cmd_id_; }
 
-    rokae::OperationState GetRobotState();
+    virtual rokae::OperationState GetRobotState();
 
 private:
+    bool queueManualJointTarget(const std::array<double, 6>& target, double speed,
+                                std::string& message, const std::function<bool()>& can_start = {});
     bool prepareManualCartesian(unsigned axis, unsigned frame, double delta,
                                double linear_speed, double angular_speed,
                                std::array<double,6>& target, std::string& message, bool execute);

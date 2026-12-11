@@ -50,20 +50,23 @@ class ScanArchive:
     def save(self):
         write_json(self.directory / 'scan.json', self.record)
 
-    def plan(self, points, results, preview, frame_id):
+    def plan(self, prompts, results, preview, frame_id):
         plan_name = f"plan-{len(self.record['plans'])+1:03d}"
         path = self.directory / plan_name
         path.mkdir()
         write_image(path / 'preview.jpg', preview)
         objects = []
-        for selected, poses, error in results:
-            item = {'id': selected.object_id, 'error': error, 'poses': [pose_data(pose) for pose in poses]}
+        seeds = []
+        for (points, labels), (selected, poses, error) in zip(prompts, results):
+            seeds.append(next(point for point, label in zip(points, labels) if label == 1))
+            item = {'id': selected.object_id, 'error': error, 'poses': [pose_data(pose) for pose in poses],
+                    'prompts': {'points_px': points, 'labels': labels}}
             if hasattr(selected, 'mask'):
                 mask_name = f'mask-{selected.object_id:02d}.png'
                 write_image(path / mask_name, (selected.mask > .5).astype(np.uint8) * 255)
                 item['mask'] = mask_name
             objects.append(item)
-        write_json(path / 'objects.json', {'frame_id': frame_id, 'points_px': points, 'objects': objects})
+        write_json(path / 'objects.json', {'frame_id': frame_id, 'points_px': seeds, 'objects': objects})
         self.record['plans'].append({'path': plan_name, 'objects': len(objects)})
         self.record.update(state='planned', preview=f'{plan_name}/preview.jpg')
         self.save()

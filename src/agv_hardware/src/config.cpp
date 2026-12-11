@@ -72,6 +72,9 @@ bool loadChassisConfig(const std::unordered_map<std::string, std::string>& param
         read("manual_start_unpowered", [&](const std::string& s) {
             candidate.manual_start_unpowered = boolean(s);
         });
+        read("enable_shared_scan", [&](const std::string& s) {
+            candidate.enable_shared_scan = boolean(s);
+        });
         read("chassis_ip", [&](const std::string& text) { candidate.chassis_ip = text; });
         in_addr address{};
         if (inet_pton(AF_INET, candidate.chassis_ip.c_str(), &address) != 1)

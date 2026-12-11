@@ -20,6 +20,7 @@ from std_srvs.srv import SetBool
 import xacro
 
 from agv_operator_ui.app import OperatorWindow, load_config
+from agv_operator_ui.arm_targets import ArmTargets
 from agv_operator_ui.images import decode_image
 from agv_operator_ui.manual_agv import (
     GUARDED, HEARTBEAT, INPUT, LEASE_SECONDS, RAW, ManualAgvGate, valid_velocity,
@@ -165,11 +166,19 @@ def test_window_two_live_streams_expire_independently(ros, qt):
                                  name=['joint'], position=[0.]))
         qt.processEvents()
 
+    def depth_reader_ids():
+        return [tuple(info.endpoint_gid) for info in node.get_subscriptions_info_by_topic('/depth/image_raw')
+                if info.node_name == 'agv_operator_ui']
+
     try:
         assert wait_until(lambda: window.badges['相机'].text().endswith('就绪'), publish)
+        original = depth_reader_ids()
+        assert len(original) == 1
         assert wait_until(lambda: window.badges['相机'].text().endswith('数据过期'),
                           lambda: publish(False))
         assert window.color_view.rgb is not None and window.depth_view.rgb is None
+        assert wait_until(lambda: bool(depth_reader_ids()) and depth_reader_ids() != original,
+                          lambda: publish(False))
         window.show_page('相机')
         assert window.pages.currentWidget() is window.page_by_title['相机']
         assert wait_until(lambda: window.depth_view.rgb is not None, publish)
@@ -213,6 +222,23 @@ def test_window_launches_only_checked_devices_and_continues_on_failure(ros, qt, 
         assert wait_until(lambda: window.close_complete, qt.processEvents)
 
 
+def test_planning_backend_launch_reuses_the_manual_driver(ros, qt, monkeypatch):
+    window = OperatorWindow(config(), enable_rendering=False)
+    launched = []
+    monkeypatch.setattr(window.processes, 'start', lambda name, command: launched.append((name, command)))
+    window.snap = {'task_graph': {'agv_hardware_topic_node', 'agv_operator_ui'}}
+    try:
+        window.scan_page.start.click()
+        [(name, command)] = launched
+        assert name == '路径规划'
+        assert command[:4] == ['ros2', 'launch', 'pathplanner', 'ros2_pathplanner_launch.py']
+        assert {'operator_mode:=true', 'operator_shared_arm:=true'}.issubset(command)
+        assert 'enable_shared_scan:=true' in launch_command('机械臂', config())
+    finally:
+        window.close()
+        assert wait_until(lambda: window.close_complete, qt.processEvents)
+
+
 def test_network_fields_connect_devices_individually(ros, qt, monkeypatch):
     window = OperatorWindow(config(), enable_rendering=False)
     window.show_page('连接与日志')
@@ -235,6 +261,87 @@ def test_network_fields_connect_devices_individually(ros, qt, monkeypatch):
     finally:
         window.close()
         assert wait_until(lambda: window.close_complete, qt.processEvents)
+
+
+def test_arm_targets_convert_units_and_save_without_sending(qt, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QSettings
+    from PyQt5.QtWidgets import QInputDialog
+    import agv_operator_ui.arm_targets as targets
+
+    filename = str(tmp_path / 'presets.ini')
+    monkeypatch.setattr(targets, 'QSettings', lambda *args: QSettings(filename, QSettings.IniFormat))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args: ('工位 A', True))
+    commands = []
+    arm = {'target_ready': True, 'positions_deg': [10, 20, 30, 40, 50, 60],
+           'sdk_pose_display': [100, 200, 300, 10, 20, 30]}
+    joint = ArmTargets(False, lambda *args: commands.append(args))
+    joint.update_arm(arm, False)
+    joint.copy.click()
+    joint.save.click()
+    joint.move.click()
+    assert not commands
+    saved = ArmTargets(False, lambda *args: commands.append(args))
+    saved.load_preset('工位 A')
+    saved.update_arm(arm, True)
+    saved.move.click()
+    assert commands[-1][:2] == ('arm_target', False)
+    assert commands[-1][2] == pytest.approx(np.deg2rad(arm['positions_deg']))
+    saved.angle_unit.setCurrentIndex(1)
+    assert saved.fields[0].accessibleName() == 'J1 (rad)'
+    assert saved.values() == pytest.approx(np.deg2rad(arm['positions_deg']))
+    saved.fields[0].setText('0.5')
+    saved.move.click()
+    assert commands[-1][2][0] == pytest.approx(0.5)
+    saved.fields[0].setText('3.01')
+    assert not saved.move.isEnabled()
+    saved.load_preset('工位 A')
+    assert saved.values() == pytest.approx(np.deg2rad(arm['positions_deg']))
+    monkeypatch.setattr(QInputDialog, 'getText', lambda *args: ('弧度位姿', True))
+    saved.fields[0].setText('0.5')
+    saved.save.click()
+    saved.angle_unit.setCurrentIndex(0)
+    saved.load_preset('弧度位姿')
+    assert saved.values()[0] == pytest.approx(math.degrees(0.5))
+    tcp = ArmTargets(True, lambda *args: commands.append(args))
+    tcp.update_arm(arm, True)
+    tcp.copy.click()
+    tcp.move.click()
+    assert commands[-1][:2] == ('arm_target', True)
+    assert commands[-1][2] == pytest.approx([.1, .2, .3, *np.deg2rad([10, 20, 30])])
+
+
+def test_device_addresses_prefill_and_persist(ros, qt, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QSettings
+    import agv_operator_ui.app as app_module
+
+    class TemporarySettings(QSettings):
+        def __init__(self, *args):
+            super().__init__(str(tmp_path / 'operator.ini'), QSettings.IniFormat)
+
+    monkeypatch.setattr(app_module, 'QSettings', TemporarySettings)
+    window = OperatorWindow(config(), enable_rendering=False)
+    try:
+        assert window.fields['arm_ip'].text() == '192.168.1.158'
+        assert window.fields['agv_ip'].text() == '192.168.1.109'
+        window.fields['arm_ip'].setText('192.0.2.158')
+        window.fields['agv_ip'].setText('192.0.2.109')
+        window.save_connection_ips.click()
+        assert '已保存' in window.default_ips_status.text()
+        window.fields['agv_ip'].setText('192.0.2.300')
+        window.save_connection_ips.click()
+        assert '格式无效' in window.default_ips_status.text()
+    finally:
+        window.close()
+        assert wait_until(lambda: window.close_complete, qt.processEvents)
+    reopened = OperatorWindow(config(), enable_rendering=False)
+    try:
+        assert reopened.fields['arm_ip'].text() == '192.0.2.158'
+        assert reopened.fields['agv_ip'].text() == '192.0.2.109'
+        assert not reopened.fields['agv_ip'].isModified()
+        assert not reopened.processes.running
+    finally:
+        reopened.close()
+        assert wait_until(lambda: reopened.close_complete, qt.processEvents)
 
 
 def test_global_logs_stay_visible_and_record_when_collapsed(ros, qt):

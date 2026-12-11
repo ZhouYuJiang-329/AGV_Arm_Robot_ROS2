@@ -31,12 +31,13 @@ PROFILE_FILES = ('map', 'params_file', 'commissioning_file', 'guard_params', 'li
                  'odom_params', 'localization_params', 'lidar_mounts_file')
 
 
-def launch_commands(filename, agv_ip=''):
+def launch_commands(filename, agv_ip='', *, prefer_entered_agv_ip=True):
     source = Path(filename).expanduser().resolve()
     data = yaml.safe_load(source.read_text(encoding='utf-8'))
     if not isinstance(data, dict) or set(data) - {'connection'} != set(PROFILE_FILES):
         raise ValueError('现场 YAML 需要 ' + '、'.join(PROFILE_FILES))
-    address = agv_ip or data.get('connection', '')
+    configured = data.get('connection', '')
+    address = (agv_ip or configured) if prefer_entered_agv_ip else (configured or agv_ip)
     if not isinstance(address, str):
         raise ValueError('现场 YAML 的 connection 需要 IPv4 地址')
     data['connection'] = ipv4_address(address, 'AGV')
@@ -89,7 +90,8 @@ class ScanTask:
             except OSError as error:
                 self.log(f'[到站扫描] 写入任务记录失败：{error}')
 
-    def start(self, profile, snapshot, config, arm_ip, local_ip, agv_ip=''):
+    def start(self, profile, snapshot, config, arm_ip, local_ip, agv_ip='', *,
+              prefer_entered_agv_ip=True):
         if self.active:
             return
         try:
@@ -101,7 +103,8 @@ class ScanTask:
                 raise ValueError('请先结束已有链路：' + '、'.join(sorted(occupied)))
             arm_ip = ipv4_address(arm_ip, '机械臂')
             local_ip = ipv4_address(local_ip, '本机网卡', allow_auto=True)
-            self.odometry, self.navigation, map_file = launch_commands(profile, agv_ip)
+            self.odometry, self.navigation, map_file = launch_commands(
+                profile, agv_ip, prefer_entered_agv_ip=prefer_entered_agv_ip)
             root = Path(config['scan_history_directory']).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             directory = Path(mkdtemp(prefix='task-' + datetime.now().strftime('%Y%m%d-%H%M%S-'),

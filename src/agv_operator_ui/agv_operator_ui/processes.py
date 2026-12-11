@@ -79,7 +79,7 @@ def launch_command(device, config):
         address = ipv4_address(config['arm_ip'], '机械臂')
         local = ipv4_address(config['arm_local_ip'], '本机网卡', allow_auto=True)
         return ['ros2', 'launch', 'handeye_calibration', 'arm2_manual_hardware.launch.py',
-                'robot_ip:=' + address, 'local_ip:=' + local]
+                'robot_ip:=' + address, 'local_ip:=' + local, 'enable_shared_scan:=true']
     if device == 'AGV':
         args = ['connection:=' + ipv4_address(config['agv_ip'], 'AGV')]
         if config['agv_manual_profile']:

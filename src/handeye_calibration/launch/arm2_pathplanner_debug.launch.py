@@ -124,6 +124,7 @@ def setup(context):
                     'operator_mode': value('operator_mode') == 'true',
                     'operator_require_stationary': value('require_stationary') == 'true',
                     'operator_record_directory': value('record_directory'),
+                    'model_path': value('model_path'),
                     'batch_execute': execute_paths == 'true',
                     'enable_visualization': value('enable_visualization') == 'true',
                 },
@@ -153,6 +154,7 @@ def generate_launch_description():
         DeclareLaunchArgument('depth_topic', default_value='/depth/image_raw'),
         DeclareLaunchArgument('require_stationary', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('record_directory', default_value=str(Path.home() / 'agv_scan_tasks')),
+        DeclareLaunchArgument('model_path', default_value=''),
         DeclareLaunchArgument('enable_visualization', default_value='false', choices=['false', 'true']),
         OpaqueFunction(function=setup),
     ])

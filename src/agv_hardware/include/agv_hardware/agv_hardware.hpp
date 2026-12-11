@@ -22,6 +22,8 @@
 #include <std_srvs/srv/trigger.hpp>
 #include <arm_manual_interfaces/srv/jog_joint.hpp>
 #include <arm_manual_interfaces/srv/jog_cartesian.hpp>
+#include <arm_manual_interfaces/srv/move_target.hpp>
+#include <arm_manual_interfaces/msg/checked_path.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/point_stamped.hpp>
@@ -135,6 +137,8 @@ private:
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr joint_cmd_sub_;
     rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr cartesian_cmd_sub_;
     rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr cartesian_path_sub_;
+    rclcpp::Subscription<arm_manual_interfaces::msg::CheckedPath>::SharedPtr shared_path_sub_;
+    int64_t last_shared_path_stamp_ns_{0};
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr cartesian_path_status_pub_;
     rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr manual_feedback_pub_;
     rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr manual_power_pub_;
@@ -142,6 +146,7 @@ private:
     rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr manual_enable_srv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr manual_stop_srv_, manual_logs_srv_;
     rclcpp::Service<arm_manual_interfaces::srv::JogJoint>::SharedPtr manual_jog_srv_;
+    rclcpp::Service<arm_manual_interfaces::srv::MoveTarget>::SharedPtr manual_target_srv_;
     rclcpp::Service<arm_manual_interfaces::srv::JogCartesian>::SharedPtr manual_cartesian_srv_, manual_cartesian_preview_srv_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr manual_heartbeat_sub_;
     rclcpp::TimerBase::SharedPtr manual_watchdog_;
